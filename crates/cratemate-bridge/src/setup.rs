@@ -287,21 +287,85 @@ pub fn build_drawfish(target_dir: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
-pub async fn run_setup(config_path: &Path, skip_stockfish: bool, skip_drawfish: bool, force: bool) -> Result<()> {
+fn engine_binary_name(base: &str) -> String {
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    format!("{base}{ext}")
+}
+
+fn find_bundled_binary_in(exe_dir: &Path, base: &str) -> Option<PathBuf> {
+    let candidate = exe_dir.join(engine_binary_name(base));
+    candidate.is_file().then_some(candidate)
+}
+
+pub fn find_bundled_drawfish() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    find_bundled_binary_in(exe_dir, "drawfish")
+}
+
+pub fn install_bundled_binary(src: &Path, target_dir: &Path, base: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(target_dir)?;
+    let dest = target_dir.join(engine_binary_name(base));
+    std::fs::copy(src, &dest).with_context(|| {
+        format!(
+            "failed to copy bundled {} from {} to {}",
+            base,
+            src.display(),
+            dest.display()
+        )
+    })?;
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&dest)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&dest, perms)?;
+    }
+    Ok(dest)
+}
+
+pub async fn run_setup(
+    config_path: &Path,
+    skip_stockfish: bool,
+    skip_drawfish: bool,
+    force: bool,
+    if_missing: bool,
+) -> Result<()> {
     let dir = engines_dir();
     std::fs::create_dir_all(&dir)?;
 
+    let stockfish_dest = dir.join(engine_binary_name("stockfish"));
     if !skip_stockfish {
-        match install_stockfish(&dir).await {
-            Ok(p) => println!("[ok] Stockfish installed at {}", p.display()),
-            Err(err) => println!("[warn] Stockfish install failed: {err}"),
+        if if_missing && !force && stockfish_dest.is_file() {
+            println!("[skip] Stockfish already installed at {}", stockfish_dest.display());
+        } else {
+            match install_stockfish(&dir).await {
+                Ok(p) => println!("[ok] Stockfish installed at {}", p.display()),
+                Err(err) => println!("[warn] Stockfish install failed: {err}"),
+            }
         }
     }
 
+    let drawfish_dest = dir.join(engine_binary_name("drawfish"));
     if !skip_drawfish {
-        match build_drawfish(&dir) {
-            Ok(p) => println!("[ok] Drawfish built at {}", p.display()),
-            Err(err) => println!("[warn] Drawfish build failed: {err}"),
+        if if_missing && !force && drawfish_dest.is_file() {
+            println!("[skip] Drawfish already installed at {}", drawfish_dest.display());
+        } else if let Some(bundled) = find_bundled_drawfish() {
+            match install_bundled_binary(&bundled, &dir, "drawfish") {
+                Ok(p) => println!(
+                    "[ok] Installed bundled Drawfish from {} to {}",
+                    bundled.display(),
+                    p.display()
+                ),
+                Err(err) => println!("[warn] Failed to install bundled Drawfish: {err}"),
+            }
+        } else {
+            match build_drawfish(&dir) {
+                Ok(p) => println!("[ok] Drawfish built at {}", p.display()),
+                Err(err) => println!(
+                    "[warn] Drawfish skipped (optional): {err}\n       Download an official release zip to get prebuilt Drawfish without a compiler."
+                ),
+            }
         }
     }
 
@@ -396,4 +460,34 @@ pub async fn run_doctor(config_path: &Path) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_and_installs_bundled_drawfish_binary() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        assert!(find_bundled_binary_in(src_dir.path(), "drawfish").is_none());
+
+        let expected_name = engine_binary_name("drawfish");
+        let bundled = src_dir.path().join(&expected_name);
+        std::fs::write(&bundled, b"fake-drawfish-binary").unwrap();
+
+        let found = find_bundled_binary_in(src_dir.path(), "drawfish").unwrap();
+        assert_eq!(found, bundled);
+
+        let dest = install_bundled_binary(&found, target_dir.path(), "drawfish").unwrap();
+        assert_eq!(dest, target_dir.path().join(expected_name));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"fake-drawfish-binary");
+    }
+
+    #[test]
+    fn ignores_directory_named_like_bundled_binary() {
+        let src_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(src_dir.path().join(engine_binary_name("drawfish"))).unwrap();
+        assert!(find_bundled_binary_in(src_dir.path(), "drawfish").is_none());
+    }
 }

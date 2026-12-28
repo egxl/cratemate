@@ -1,0 +1,305 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-extension:
+    name: Build Chrome & Firefox Extensions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+          else
+            VER="$(node -p "require('./package.json').version")"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Fetch Stockfish.wasm offline fallback
+        run: pnpm fetch:wasm
+
+      - name: Typecheck & run TS tests
+        run: |
+          pnpm typecheck
+          pnpm test:ts
+
+      - name: Build Chrome MV3 and Firefox MV2 extensions
+        run: |
+          pnpm build
+          pnpm build:firefox
+
+      - name: Package extension zips
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ steps.version.outputs.version }}"
+          mkdir -p dist
+          test -f packages/extension/.output/chrome-mv3/wasm/stockfish.js
+          test -f packages/extension/.output/chrome-mv3/wasm/stockfish.wasm
+          test -f packages/extension/.output/firefox-mv2/wasm/stockfish.js
+          test -f packages/extension/.output/firefox-mv2/wasm/stockfish.wasm
+          (cd packages/extension/.output/chrome-mv3 && zip -r "${GITHUB_WORKSPACE}/dist/cratemate-chrome-mv3-${VER}.zip" .)
+          (cd packages/extension/.output/firefox-mv2 && zip -r "${GITHUB_WORKSPACE}/dist/cratemate-firefox-mv2-${VER}.zip" .)
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extension-packages
+          path: dist/*.zip
+          if-no-files-found: error
+
+  build-bridge:
+    name: Build Bridge (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive_base: cratemate-windows-x64
+            bin_ext: .exe
+            drawfish_arches: "x86-64-modern x86-64"
+            drawfish_comp: mingw
+            run_tests: true
+          - label: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive_base: cratemate-linux-x64
+            bin_ext: ""
+            drawfish_arches: "x86-64-modern x86-64"
+            drawfish_comp: gcc
+            run_tests: true
+          - label: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            archive_base: cratemate-macos-arm64
+            bin_ext: ""
+            drawfish_arches: "general-64"
+            drawfish_comp: clang
+            run_tests: true
+          - label: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            archive_base: cratemate-macos-x64
+            bin_ext: ""
+            drawfish_arches: "x86-64-modern x86-64"
+            drawfish_comp: clang
+            run_tests: false
+            cross_arch: x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Setup MSYS2 MinGW (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: git mingw-w64-x86_64-gcc make
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential zip
+
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+          else
+            VER="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Run Rust unit tests
+        if: ${{ matrix.run_tests }}
+        run: cargo test --workspace
+
+      - name: Build cratemate bridge binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Build nmrugg/Drawfish (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/nmrugg/Drawfish.git drawfish-src
+          BUILT=""
+          EXTRA_CXX="-Wno-register"
+          EXTRA_LD=""
+          if [[ -n "${{ matrix.cross_arch }}" ]]; then
+            EXTRA_CXX="${EXTRA_CXX} -arch ${{ matrix.cross_arch }}"
+            EXTRA_LD="-arch ${{ matrix.cross_arch }}"
+          fi
+          for ARCH in ${{ matrix.drawfish_arches }}; do
+            echo "Trying Drawfish ARCH=${ARCH} COMP=${{ matrix.drawfish_comp }}..."
+            if make -C drawfish-src/src clean || true; then :; fi
+            if make -C drawfish-src/src build \
+              ARCH="${ARCH}" \
+              COMP="${{ matrix.drawfish_comp }}" \
+              EXTRACXXFLAGS="${EXTRA_CXX}" \
+              EXTRALDFLAGS="${EXTRA_LD}"; then
+              if [[ -f drawfish-src/src/drawfish ]]; then
+                BUILT="drawfish-src/src/drawfish"
+              elif [[ -f drawfish-src/src/stockfish ]]; then
+                BUILT="drawfish-src/src/stockfish"
+              fi
+              break
+            fi
+          done
+          if [[ -z "${BUILT}" ]]; then
+            echo "::error::Failed to compile nmrugg/Drawfish"
+            exit 1
+          fi
+          mkdir -p staging
+          cp "${BUILT}" staging/drawfish
+          chmod +x staging/drawfish
+          if [[ "${{ matrix.run_tests }}" == "true" ]]; then
+            printf 'uci\nquit\n' | ./staging/drawfish | grep -q 'uciok'
+            echo "[ok] Drawfish responded to UCI handshake"
+          else
+            file staging/drawfish
+          fi
+
+      - name: Build nmrugg/Drawfish (Windows MinGW)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/nmrugg/Drawfish.git drawfish-src
+          BUILT=""
+          for ARCH in ${{ matrix.drawfish_arches }}; do
+            echo "Trying Drawfish ARCH=${ARCH} COMP=mingw..."
+            make -C drawfish-src/src clean || true
+            if make -C drawfish-src/src build ARCH="${ARCH}" COMP=mingw EXTRACXXFLAGS="-Wno-register"; then
+              if [[ -f drawfish-src/src/drawfish.exe ]]; then
+                BUILT="drawfish-src/src/drawfish.exe"
+              elif [[ -f drawfish-src/src/stockfish.exe ]]; then
+                BUILT="drawfish-src/src/stockfish.exe"
+              fi
+              break
+            fi
+          done
+          if [[ -z "${BUILT}" ]]; then
+            echo "::error::Failed to compile nmrugg/Drawfish on Windows"
+            exit 1
+          fi
+          mkdir -p staging
+          cp "${BUILT}" staging/drawfish.exe
+          printf 'uci\nquit\n' | ./staging/drawfish.exe | grep -q 'uciok'
+          echo "[ok] Drawfish responded to UCI handshake"
+
+      - name: Package bridge archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ steps.version.outputs.version }}"
+          PKG_DIR="dist/${{ matrix.archive_base }}-${VER}"
+          mkdir -p "${PKG_DIR}"
+          cp "target/${{ matrix.target }}/release/cratemate" "${PKG_DIR}/cratemate"
+          cp staging/drawfish "${PKG_DIR}/drawfish"
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            tr -d '\r' < "packaging/Start Cratemate.command" > "${PKG_DIR}/Start Cratemate.command"
+            chmod +x "${PKG_DIR}/Start Cratemate.command"
+          else
+            tr -d '\r' < "packaging/start-cratemate.sh" > "${PKG_DIR}/start-cratemate.sh"
+            chmod +x "${PKG_DIR}/start-cratemate.sh"
+          fi
+          cp packaging/README-FIRST.txt LICENSE THIRD_PARTY_NOTICES.md "${PKG_DIR}/"
+          chmod +x "${PKG_DIR}/cratemate" "${PKG_DIR}/drawfish"
+          (cd dist && zip -r "${{ matrix.archive_base }}-${VER}.zip" "${{ matrix.archive_base }}-${VER}")
+          ls -lh dist/*.zip
+
+      - name: Package bridge archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = "${{ steps.version.outputs.version }}"
+          $pkgName = "${{ matrix.archive_base }}-$ver"
+          $pkgDir = "dist/$pkgName"
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/cratemate.exe" "$pkgDir/cratemate.exe"
+          Copy-Item "staging/drawfish.exe" "$pkgDir/drawfish.exe"
+          Copy-Item "packaging/Start Cratemate.bat" "$pkgDir/Start Cratemate.bat"
+          Copy-Item "packaging/README-FIRST.txt", "LICENSE", "THIRD_PARTY_NOTICES.md" "$pkgDir/"
+          Compress-Archive -Path $pkgDir -DestinationPath "dist/$pkgName.zip" -Force
+          Get-Item "dist/$pkgName.zip" | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bridge-${{ matrix.label }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-extension, build-bridge]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          ls -lh
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          body: |
+            ## Downloads
+
+            ### 1. Browser Extension (Works immediately with built-in offline Stockfish.wasm)
+            - **Chrome / Edge / Brave:** `cratemate-chrome-mv3-*.zip` — unzip, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, select the unzipped folder.
+            - **Firefox 128+:** `cratemate-firefox-mv2-*.zip` — open `about:debugging` → **This Firefox** → **Load Temporary Add-on**, pick the `.zip` file directly.
+
+            ### 2. Optional Local Bridge (Full-strength Stockfish + prebuilt Drawfish + WorstFish + Syzygy)
+            - **Windows (x64):** `cratemate-windows-x64-*.zip` — unzip and double-click `Start Cratemate.bat`.
+            - **macOS (Apple Silicon / M1–M4):** `cratemate-macos-arm64-*.zip` — unzip, right-click `Start Cratemate.command` → **Open**.
+            - **macOS (Intel):** `cratemate-macos-x64-*.zip` — unzip, right-click `Start Cratemate.command` → **Open**.
+            - **Linux (x64):** `cratemate-linux-x64-*.zip` — unzip and run `./start-cratemate.sh`.
+
+            On first launch, the bridge installs the bundled Drawfish engine and automatically downloads the latest official Stockfish release.
+
+            Full step-by-step instructions: https://github.com/egxl/cratemate#readme

@@ -6,6 +6,7 @@
   "scripts": {
     "dev:bridge": "cargo run --bin cratemate -- serve",
     "dev:ext": "pnpm --filter @cratemate/extension dev",
+    "fetch:wasm": "node scripts/fetch-wasm.mjs",
     "build": "pnpm --filter @cratemate/shared build && pnpm --filter @cratemate/extension build",
     "build:firefox": "pnpm --filter @cratemate/shared build && pnpm --filter @cratemate/extension build:firefox",
     "typecheck": "pnpm -r typecheck",

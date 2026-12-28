@@ -11,6 +11,9 @@ coverage/
 
 # Local data / binaries
 .cratemate/
+.artifacts/
+packages/extension/public/wasm/stockfish.js
+packages/extension/public/wasm/stockfish.wasm
 *.exe
 *.bin
 *.rtbw

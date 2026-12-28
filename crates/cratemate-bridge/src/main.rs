@@ -31,9 +31,12 @@ enum Commands {
         skip_stockfish: bool,
         #[arg(long)]
         skip_drawfish: bool,
-        /// Overwrite existing engines.toml
+        /// Overwrite existing engines.toml (and reinstall engines even if present)
         #[arg(long)]
         force: bool,
+        /// Skip downloading or installing engines that already exist
+        #[arg(long)]
+        if_missing: bool,
     },
     /// Verify build tools, config, books, Syzygy paths, and engine UCI handshakes
     Doctor,
@@ -74,8 +77,9 @@ async fn main() -> Result<()> {
             skip_stockfish,
             skip_drawfish,
             force,
+            if_missing,
         } => {
-            setup::run_setup(&cfg_path, skip_stockfish, skip_drawfish, force).await?;
+            setup::run_setup(&cfg_path, skip_stockfish, skip_drawfish, force, if_missing).await?;
         }
         Commands::Doctor => {
             setup::run_doctor(&cfg_path).await?;
