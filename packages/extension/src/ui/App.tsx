@@ -1,0 +1,753 @@
+import { useState } from 'preact/hooks';
+import {
+  formatScore,
+  type CratemateConfig,
+  type PlayingAs,
+  type PremoveModeKind,
+  type PuzzleTimeMode,
+  type StrategyKind,
+} from '@cratemate/shared';
+import type { SharedState, UiCommand } from './messages';
+
+type TabId = 'engines' | 'play' | 'visuals' | 'puzzles' | 'arena';
+
+interface Props {
+  state: SharedState;
+  variant: 'hud' | 'sidepanel';
+  onCommand: (cmd: UiCommand) => void;
+}
+
+const STRATEGY_OPTIONS: Array<{ value: StrategyKind; label: string }> = [
+  { value: 'best', label: 'Best (Full Strength)' },
+  { value: 'elo_capped', label: 'Elo-Capped (UCI_Elo)' },
+  { value: 'drawfish', label: 'Drawfish (Stalemate=Win)' },
+  { value: 'worstfish', label: 'WorstFish (MultiPV Worst)' },
+  { value: 'worst_drawfish', label: 'Worst-Drawfish Combo' },
+  { value: 'equalizer', label: 'Equalizer (~0.00)' },
+  { value: 'humanized_top_n', label: 'Humanized Top-N' },
+  { value: 'cccp', label: 'CCCP (Tom7)' },
+  { value: 'random', label: 'Random Legal' },
+];
+
+export function App({ state, variant, onCommand }: Props) {
+  const [tab, setTab] = useState<TabId>('engines');
+  const cfg = state.config;
+  const update = (patch: Partial<CratemateConfig>) => onCommand({ type: 'UPDATE_CONFIG', patch });
+
+  if (variant === 'hud' && cfg.hudCollapsed) {
+    return (
+      <button
+        class="cm-pill-btn"
+        onClick={() => update({ hudCollapsed: false })}
+        title="Expand Cratemate (Alt+K)"
+      >
+        <span class={`cm-dot ${state.backend}`} />
+        <span>cratemate</span>
+        <span style={{ color: '#86efac' }}>{formatScore(state.primaryScore ?? undefined)}</span>
+      </button>
+    );
+  }
+
+  const backendLabel =
+    state.backend === 'rust' ? 'Rust Bridge' : state.backend === 'wasm' ? 'WASM Fallback' : 'Offline';
+
+  return (
+    <div class={`cm-panel ${variant}`}>
+      <div class="cm-header">
+        <div class="cm-brand">
+          <span class={`cm-dot ${state.backend}`} />
+          <span>cratemate</span>
+          <span class={`cm-badge ${state.backend}`}>{backendLabel}</span>
+        </div>
+        <div style={{ display: 'flex', gap: '4px' }}>
+          <button
+            class={`cm-icon-btn ${cfg.legitMode ? 'active' : 'danger'}`}
+            onClick={() => (cfg.legitMode ? update({ legitMode: false }) : onCommand({ type: 'PANIC' }))}
+            title="Panic / Legit Mode (Alt+Shift+P)"
+          >
+            {cfg.legitMode ? 'Legit' : 'Panic'}
+          </button>
+          {variant === 'hud' && (
+            <button
+              class="cm-icon-btn"
+              onClick={() => update({ hudCollapsed: true })}
+              title="Collapse HUD (Alt+K)"
+            >
+              –
+            </button>
+          )}
+        </div>
+      </div>
+
+      {state.connectedTabs.length > 1 && (
+        <div
+          class="cm-row"
+          style={{ padding: '5px 10px', background: '#151921', borderBottom: '1px solid #2e3543' }}
+        >
+          <span style={{ fontSize: '10.5px', color: '#98a2b3' }}>Active Tab</span>
+          <select
+            class="cm-select"
+            value={state.pinnedTabId ?? 'auto'}
+            onChange={(e) => {
+              const v = (e.target as HTMLSelectElement).value;
+              onCommand({ type: 'PIN_TAB', tabId: v === 'auto' ? null : Number(v) });
+            }}
+          >
+            <option value="auto">Auto (Focused)</option>
+            {state.connectedTabs.map((t) => (
+              <option key={t.tabId} value={t.tabId}>
+                Pin #{t.tabId}: {t.title.slice(0, 18)}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      <div class="cm-tabs">
+        {(
+          [
+            ['engines', 'Engines'],
+            ['play', 'Play'],
+            ['visuals', 'Visuals'],
+            ['puzzles', 'Puzzles'],
+            ['arena', 'Arena'],
+          ] as Array<[TabId, string]>
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            class={`cm-tab ${tab === id ? 'active' : ''}`}
+            onClick={() => setTab(id)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      <div class="cm-body">
+        {tab === 'engines' && (
+          <>
+            <div class="cm-group">
+              <div class="cm-group-title">Primary Engine & Strategy</div>
+              <div class="cm-row">
+                <label>Engine</label>
+                <select
+                  class="cm-select"
+                  value={cfg.primaryEngineId}
+                  onChange={(e) => update({ primaryEngineId: (e.target as HTMLSelectElement).value })}
+                >
+                  {(state.engines.length > 0
+                    ? state.engines
+                    : [
+                        { id: 'stockfish', name: 'Stockfish', path: '', exists: true, threads: 0, hash_mb: 0 },
+                        { id: 'drawfish', name: 'Drawfish', path: '', exists: true, threads: 0, hash_mb: 0 },
+                      ]
+                  ).map((eng) => (
+                    <option key={eng.id} value={eng.id}>
+                      {eng.name} {eng.exists ? '' : '(missing)'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div class="cm-row">
+                <label>Strategy</label>
+                <select
+                  class="cm-select"
+                  value={cfg.strategy}
+                  onChange={(e) =>
+                    update({ strategy: (e.target as HTMLSelectElement).value as StrategyKind })
+                  }
+                >
+                  {STRATEGY_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div class="cm-row">
+                <label>Playing As</label>
+                <select
+                  class="cm-select"
+                  value={cfg.playingAs}
+                  onChange={(e) =>
+                    update({ playingAs: (e.target as HTMLSelectElement).value as PlayingAs })
+                  }
+                >
+                  <option value="auto">Auto</option>
+                  <option value="white">White</option>
+                  <option value="black">Black</option>
+                  <option value="both">Both</option>
+                </select>
+              </div>
+
+              {cfg.strategy === 'elo_capped' && (
+                <div class="cm-row">
+                  <label>Target Elo</label>
+                  <input
+                    class="cm-input"
+                    type="number"
+                    min={1320}
+                    max={3190}
+                    step={50}
+                    value={cfg.eloCap}
+                    onChange={(e) => update({ eloCap: Number((e.target as HTMLInputElement).value) })}
+                  />
+                </div>
+              )}
+
+              {cfg.strategy === 'humanized_top_n' && (
+                <>
+                  <div class="cm-row">
+                    <label>Top N</label>
+                    <input
+                      class="cm-input"
+                      type="number"
+                      min={2}
+                      max={10}
+                      value={cfg.humanizedTopN}
+                      onChange={(e) =>
+                        update({ humanizedTopN: Number((e.target as HTMLInputElement).value) })
+                      }
+                    />
+                  </div>
+                  <div class="cm-row">
+                    <label>Max Loss (cp)</label>
+                    <input
+                      class="cm-input"
+                      type="number"
+                      min={10}
+                      max={500}
+                      step={10}
+                      value={cfg.humanizedThresholdCp}
+                      onChange={(e) =>
+                        update({ humanizedThresholdCp: Number((e.target as HTMLInputElement).value) })
+                      }
+                    />
+                  </div>
+                </>
+              )}
+
+              {(cfg.strategy === 'worstfish' || cfg.strategy === 'worst_drawfish') && (
+                <div class="cm-row">
+                  <label>ms / legal move</label>
+                  <input
+                    class="cm-input"
+                    type="number"
+                    min={20}
+                    max={500}
+                    step={10}
+                    value={cfg.worstfishPerMoveMs}
+                    onChange={(e) =>
+                      update({ worstfishPerMoveMs: Number((e.target as HTMLInputElement).value) })
+                    }
+                  />
+                </div>
+              )}
+
+              <div class="cm-row">
+                <label>Continuous Analysis</label>
+                <input
+                  type="checkbox"
+                  checked={cfg.continuousAnalysis}
+                  onChange={(e) =>
+                    update({ continuousAnalysis: (e.target as HTMLInputElement).checked })
+                  }
+                />
+              </div>
+              <div class="cm-row">
+                <label>Polyglot Book {state.hasBook ? '(loaded)' : '(none)'}</label>
+                <input
+                  type="checkbox"
+                  checked={cfg.useBook}
+                  onChange={(e) => update({ useBook: (e.target as HTMLInputElement).checked })}
+                />
+              </div>
+              <div class="cm-row">
+                <label>Syzygy TB {state.hasSyzygy ? '(loaded)' : '(none)'}</label>
+                <input
+                  type="checkbox"
+                  checked={cfg.useSyzygy}
+                  onChange={(e) => update({ useSyzygy: (e.target as HTMLInputElement).checked })}
+                />
+              </div>
+              <div class="cm-row">
+                <label>WASM Fallback</label>
+                <input
+                  type="checkbox"
+                  checked={cfg.wasmFallbackEnabled}
+                  onChange={(e) =>
+                    update({ wasmFallbackEnabled: (e.target as HTMLInputElement).checked })
+                  }
+                />
+              </div>
+            </div>
+
+            <div class="cm-group">
+              <div class="cm-group-title">
+                Live Lines ({state.timeControl.toUpperCase()})
+              </div>
+              <div class="cm-pv">
+                {state.primaryPvs.length === 0 ? (
+                  <div style={{ color: '#98a2b3' }}>
+                    {state.primaryMove ? `Best move: ${state.primaryMove}` : 'Waiting for position...'}
+                  </div>
+                ) : (
+                  state.primaryPvs.slice(0, 4).map((line) => (
+                    <div key={line.multipv} class="cm-pv-row">
+                      <span class="cm-pv-score">{formatScore(line.score)}</span>
+                      <span style={{ color: '#98a2b3' }}>d{line.depth}</span>
+                      <span class="cm-pv-line">{line.pv.slice(0, 6).join(' ')}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            <div class="cm-group">
+              <div class="cm-group-title">Bridge Connection</div>
+              <div class="cm-row">
+                <label>WS URL</label>
+                <input
+                  class="cm-input"
+                  type="text"
+                  value={cfg.bridgeUrl}
+                  onChange={(e) => update({ bridgeUrl: (e.target as HTMLInputElement).value })}
+                />
+              </div>
+              <div class="cm-row">
+                <label>Auth Token</label>
+                <input
+                  class="cm-input"
+                  type="password"
+                  placeholder="optional"
+                  value={cfg.bridgeAuthToken}
+                  onChange={(e) => update({ bridgeAuthToken: (e.target as HTMLInputElement).value })}
+                />
+              </div>
+            </div>
+          </>
+        )}
+
+        {tab === 'play' && (
+          <>
+            <div class="cm-group">
+              <div class="cm-group-title">Humanized Automove</div>
+              <div class="cm-row">
+                <label>Enable Automove</label>
+                <input
+                  type="checkbox"
+                  checked={cfg.autoMove}
+                  onChange={(e) => update({ autoMove: (e.target as HTMLInputElement).checked })}
+                />
+              </div>
+              <div class="cm-row">
+                <label>Min Delay (ms)</label>
+                <input
+                  class="cm-input"
+                  type="number"
+                  min={0}
+                  max={10000}
+                  step={50}
+                  value={cfg.autoMoveMinMs}
+                  onChange={(e) => update({ autoMoveMinMs: Number((e.target as HTMLInputElement).value) })}
+                />
+              </div>
+              <div class="cm-row">
+                <label>Max Delay (ms)</label>
+                <input
+                  class="cm-input"
+                  type="number"
+                  min={0}
+                  max={20000}
+                  step={50}
+                  value={cfg.autoMoveMaxMs}
+                  onChange={(e) => update({ autoMoveMaxMs: Number((e.target as HTMLInputElement).value) })}
+                />
+              </div>
+              <div class="cm-row">
+                <label>Opening Speedup</label>
+                <input
+                  type="checkbox"
+                  checked={cfg.autoMoveOpeningSpeedup}
+                  onChange={(e) =>
+                    update({ autoMoveOpeningSpeedup: (e.target as HTMLInputElement).checked })
+                  }
+                />
+              </div>
+              <div class="cm-row">
+                <label>Complexity Scaling</label>
+                <input
+                  type="checkbox"
+                  checked={cfg.autoMoveComplexityScaling}
+                  onChange={(e) =>
+                    update({ autoMoveComplexityScaling: (e.target as HTMLInputElement).checked })
+                  }
+                />
+              </div>
+            </div>
+
+            <div class="cm-group">
+              <div class="cm-group-title">Automatic Premove & Ponder</div>
+              <div class="cm-row">
+                <label>Ponder Preview Arrow</label>
+                <input
+                  type="checkbox"
+                  checked={cfg.ponderPreview}
+                  onChange={(e) => update({ ponderPreview: (e.target as HTMLInputElement).checked })}
+                />
+              </div>
+              <div class="cm-row">
+                <label>Premove Mode</label>
+                <select
+                  class="cm-select"
+                  value={cfg.premoveMode}
+                  onChange={(e) =>
+                    update({ premoveMode: (e.target as HTMLSelectElement).value as PremoveModeKind })
+                  }
+                >
+                  <option value="off">Off</option>
+                  <option value="safe">Safe (Strict Unique)</option>
+                  <option value="aggressive">Aggressive (Ponder)</option>
+                  <option value="low_time">Low-Time Auto</option>
+                </select>
+              </div>
+              {(cfg.premoveMode === 'aggressive' || cfg.premoveMode === 'low_time') && (
+                <div class="cm-row">
+                  <label>Min PV Gap (cp)</label>
+                  <input
+                    class="cm-input"
+                    type="number"
+                    min={0}
+                    max={500}
+                    step={20}
+                    value={cfg.premoveMinGapCp}
+                    onChange={(e) =>
+                      update({ premoveMinGapCp: Number((e.target as HTMLInputElement).value) })
+                    }
+                  />
+                </div>
+              )}
+              {cfg.premoveMode === 'low_time' && (
+                <div class="cm-row">
+                  <label>Clock Threshold (ms)</label>
+                  <input
+                    class="cm-input"
+                    type="number"
+                    min={1000}
+                    max={60000}
+                    step={1000}
+                    value={cfg.premoveLowTimeMs}
+                    onChange={(e) =>
+                      update({ premoveLowTimeMs: Number((e.target as HTMLInputElement).value) })
+                    }
+                  />
+                </div>
+              )}
+              {state.ponderReply && (
+                <div style={{ fontSize: '11px', color: state.premoveApproved ? '#86efac' : '#98a2b3' }}>
+                  Ponder: <b>{state.ponderReply}</b> ({state.premoveApproved ? 'approved' : state.premoveReason || 'preview'})
+                </div>
+              )}
+            </div>
+
+            <div class="cm-group">
+              <div class="cm-group-title">Profiles & Queue</div>
+              <div class="cm-row">
+                <label>Auto Time-Control Profile</label>
+                <input
+                  type="checkbox"
+                  checked={cfg.profileAutoDetect}
+                  onChange={(e) =>
+                    update({ profileAutoDetect: (e.target as HTMLInputElement).checked })
+                  }
+                />
+              </div>
+              <div class="cm-row">
+                <label>Auto Queue Next Game</label>
+                <input
+                  type="checkbox"
+                  checked={cfg.autoQueue}
+                  onChange={(e) => update({ autoQueue: (e.target as HTMLInputElement).checked })}
+                />
+              </div>
+            </div>
+          </>
+        )}
+
+        {tab === 'visuals' && (
+          <>
+            <div class="cm-group">
+              <div class="cm-group-title">Board Overlays</div>
+              <div class="cm-row">
+                <label>Docked Eval Bar</label>
+                <input
+                  type="checkbox"
+                  checked={cfg.evalBarEnabled}
+                  onChange={(e) => update({ evalBarEnabled: (e.target as HTMLInputElement).checked })}
+                />
+              </div>
+              <div class="cm-row">
+                <label>Multi-PV Arrows</label>
+                <input
+                  class="cm-input"
+                  type="number"
+                  min={0}
+                  max={5}
+                  value={cfg.multiPvArrows}
+                  onChange={(e) => update({ multiPvArrows: Number((e.target as HTMLInputElement).value) })}
+                />
+              </div>
+              <div class="cm-row">
+                <label>Move Quality Badges</label>
+                <input
+                  type="checkbox"
+                  checked={cfg.moveQualityBadges}
+                  onChange={(e) =>
+                    update({ moveQualityBadges: (e.target as HTMLInputElement).checked })
+                  }
+                />
+              </div>
+              <div class="cm-row">
+                <label>Primary / Arena Color</label>
+                <div style={{ display: 'flex', gap: '4px' }}>
+                  <input
+                    class="cm-input"
+                    type="color"
+                    value={cfg.primaryArrowColor}
+                    onChange={(e) =>
+                      update({ primaryArrowColor: (e.target as HTMLInputElement).value })
+                    }
+                  />
+                  <input
+                    class="cm-input"
+                    type="color"
+                    value={cfg.arenaArrowColor}
+                    onChange={(e) =>
+                      update({ arenaArrowColor: (e.target as HTMLInputElement).value })
+                    }
+                  />
+                </div>
+              </div>
+              <div class="cm-row">
+                <label>Ponder / Book Color</label>
+                <div style={{ display: 'flex', gap: '4px' }}>
+                  <input
+                    class="cm-input"
+                    type="color"
+                    value={cfg.ponderArrowColor}
+                    onChange={(e) =>
+                      update({ ponderArrowColor: (e.target as HTMLInputElement).value })
+                    }
+                  />
+                  <input
+                    class="cm-input"
+                    type="color"
+                    value={cfg.bookArrowColor}
+                    onChange={(e) =>
+                      update({ bookArrowColor: (e.target as HTMLInputElement).value })
+                    }
+                  />
+                </div>
+              </div>
+              <button class="cm-btn" onClick={() => onCommand({ type: 'CLEAR_OVERLAY' })}>
+                Clear Arrows (Alt+X)
+              </button>
+            </div>
+
+            <div class="cm-group">
+              <div class="cm-group-title">Render Threats</div>
+              <div class="cm-row">
+                <label>Enable Threats</label>
+                <input
+                  type="checkbox"
+                  checked={cfg.renderThreats}
+                  onChange={(e) => update({ renderThreats: (e.target as HTMLInputElement).checked })}
+                />
+              </div>
+              <div class="cm-row">
+                <label>Pin / Mate</label>
+                <div style={{ display: 'flex', gap: '4px' }}>
+                  <input
+                    class="cm-input"
+                    type="color"
+                    value={cfg.threatPinColor}
+                    onChange={(e) => update({ threatPinColor: (e.target as HTMLInputElement).value })}
+                  />
+                  <input
+                    class="cm-input"
+                    type="color"
+                    value={cfg.threatMateColor}
+                    onChange={(e) => update({ threatMateColor: (e.target as HTMLInputElement).value })}
+                  />
+                </div>
+              </div>
+              <div class="cm-row">
+                <label>Undefended / Underdef.</label>
+                <div style={{ display: 'flex', gap: '4px' }}>
+                  <input
+                    class="cm-input"
+                    type="color"
+                    value={cfg.threatUndefendedColor}
+                    onChange={(e) =>
+                      update({ threatUndefendedColor: (e.target as HTMLInputElement).value })
+                    }
+                  />
+                  <input
+                    class="cm-input"
+                    type="color"
+                    value={cfg.threatUnderdefendedColor}
+                    onChange={(e) =>
+                      update({ threatUnderdefendedColor: (e.target as HTMLInputElement).value })
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+
+        {tab === 'puzzles' && (
+          <>
+            <div class="cm-group">
+              <div class="cm-group-title">Puzzle Solver</div>
+              <div class="cm-row">
+                <label>Auto-Solve Puzzles</label>
+                <input
+                  type="checkbox"
+                  checked={cfg.puzzleMode}
+                  onChange={(e) => update({ puzzleMode: (e.target as HTMLInputElement).checked })}
+                />
+              </div>
+              <div class="cm-row">
+                <label>Use RPC API Mode</label>
+                <input
+                  type="checkbox"
+                  checked={cfg.puzzleApiMode}
+                  onChange={(e) => update({ puzzleApiMode: (e.target as HTMLInputElement).checked })}
+                />
+              </div>
+              <div class="cm-row">
+                <label>API Time Mode</label>
+                <select
+                  class="cm-select"
+                  value={cfg.puzzleTimeMode}
+                  onChange={(e) =>
+                    update({ puzzleTimeMode: (e.target as HTMLSelectElement).value as PuzzleTimeMode })
+                  }
+                >
+                  <option value="legit">Legit (15–45s)</option>
+                  <option value="hour">Hour (60–90m)</option>
+                  <option value="zero">Zero (&lt;0.4s)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="cm-group">
+              <div class="cm-group-title">Bot Exploits (/play/computer)</div>
+              <button
+                class="cm-btn primary"
+                onClick={() => onCommand({ type: 'EXPLOIT', action: 'scholars_mate' })}
+              >
+                Force Bot Scholar&apos;s Mate
+              </button>
+              <button
+                class="cm-btn"
+                onClick={() => onCommand({ type: 'EXPLOIT', action: 'force_draw' })}
+              >
+                Force Draw Against Bot
+              </button>
+            </div>
+          </>
+        )}
+
+        {tab === 'arena' && (
+          <>
+            <div class="cm-group">
+              <div class="cm-group-title">Multi-Engine Arena Comparison</div>
+              <div class="cm-row">
+                <label>Enable Arena Engine</label>
+                <input
+                  type="checkbox"
+                  checked={cfg.arenaEnabled}
+                  onChange={(e) => update({ arenaEnabled: (e.target as HTMLInputElement).checked })}
+                />
+              </div>
+              <div class="cm-row">
+                <label>Arena Engine</label>
+                <select
+                  class="cm-select"
+                  value={cfg.arenaEngineId}
+                  onChange={(e) => update({ arenaEngineId: (e.target as HTMLSelectElement).value })}
+                >
+                  <option value="stockfish">Stockfish</option>
+                  <option value="drawfish">Drawfish</option>
+                  {state.engines
+                    .filter((e) => e.id !== 'stockfish' && e.id !== 'drawfish')
+                    .map((eng) => (
+                      <option key={eng.id} value={eng.id}>
+                        {eng.name}
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div class="cm-row">
+                <label>Arena Strategy</label>
+                <select
+                  class="cm-select"
+                  value={cfg.arenaStrategy}
+                  onChange={(e) =>
+                    update({ arenaStrategy: (e.target as HTMLSelectElement).value as StrategyKind })
+                  }
+                >
+                  {STRATEGY_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div class="cm-row" style={{ fontSize: '11px' }}>
+                <span style={{ color: '#86efac' }}>Primary: {state.primaryMove ?? '—'}</span>
+                <span style={{ color: '#d8b4fe' }}>
+                  Arena: {state.arenaMove ?? '—'} ({formatScore(state.arenaScore ?? undefined)})
+                </span>
+              </div>
+            </div>
+
+            <div class="cm-group">
+              <div class="cm-group-title">Console Logs</div>
+              <div class="cm-logs">
+                {state.logs.length === 0 ? (
+                  <span style={{ color: '#6b7280' }}>No log entries yet.</span>
+                ) : (
+                  state.logs.slice(-40).map((entry, idx) => (
+                    <div
+                      key={`${entry.ts}-${idx}`}
+                      class={
+                        entry.level === 'error'
+                          ? 'cm-log-error'
+                          : entry.level === 'warn'
+                            ? 'cm-log-warn'
+                            : ''
+                      }
+                    >
+                      {entry.message}
+                    </div>
+                  ))
+                )}
+              </div>
+              <button class="cm-btn" onClick={() => onCommand({ type: 'REFRESH_BOARD' })}>
+                Force Refresh (Alt+R)
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+
+      <div class="cm-footer">
+        <span>HUD: Alt+K • Panic: Alt+Shift+P</span>
+        <span>v0.1.0</span>
+      </div>
+    </div>
+  );
+}
