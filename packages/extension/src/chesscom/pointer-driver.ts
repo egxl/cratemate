@@ -91,14 +91,14 @@ export function computeHumanDelayMs(
   const max = Math.max(min, cfg.autoMoveMaxMs);
   if (max === 0) return 0;
 
-  // Box-Muller sample mapped onto skewed [min, max]
+  // Box-Muller sample mapped onto a right-skewed lognormal curve in [0, 1]
   const u1 = Math.max(1e-6, rng());
   const u2 = rng();
   const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-  const norm = Math.min(1, Math.max(0, 0.35 + z * 0.2));
+  const norm = Math.min(1, Math.max(0, Math.exp(-1.2 + 0.65 * z)));
   let target = min + (max - min) * norm;
 
-  if (cfg.autoMoveOpeningSpeedup && opts.plyCount < 10) {
+  if (cfg.autoMoveOpeningSpeedup && opts.plyCount < 12) {
     target *= 0.4;
   }
 
@@ -121,92 +121,216 @@ export function computeHumanDelayMs(
 
 const sleep = (ms: number) => new Promise<void>((res) => (ms <= 0 ? res() : setTimeout(res, ms)));
 
-async function clickPromotionPiece(pieceChar: string): Promise<boolean> {
-  const targetClass = pieceChar.toLowerCase();
-  const selectors = [
-    `.promotion-window .promotion-piece.w${targetClass}`,
-    `.promotion-window .promotion-piece.b${targetClass}`,
-    `.promotion-window [class*="${targetClass}"]`,
-  ];
+function pointer(target: Element, type: string, pt: Point, buttons: number): void {
+  target.dispatchEvent(new PointerEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    view: window,
+    clientX: pt.x,
+    clientY: pt.y,
+    pointerId: 1,
+    pointerType: 'mouse',
+    isPrimary: true,
+    button: 0,
+    buttons,
+  }));
+}
+
+async function tap(target: Element, point: Point): Promise<void> {
+  pointer(target, 'pointerdown', point, 1);
+  await sleep(20);
+  pointer(target, 'pointerup', point, 0);
+}
+
+async function instantDrag(board: ChesscomBoardElement, from: Point, to: Point): Promise<void> {
+  pointer(board, 'pointerdown', from, 1);
+  await sleep(20);
+  pointer(board, 'pointermove', to, 1);
+  pointer(board, 'pointerup', to, 0);
+}
+
+type BoardGame = NonNullable<ChesscomBoardElement['game']>;
+
+async function clickPromotionPiece(
+  pieceChar: string,
+  turnColor: 'w' | 'b' | undefined,
+  game: BoardGame,
+  fenBefore: string,
+  visibleOnly = false,
+): Promise<void> {
+  const p = pieceChar.toLowerCase();
+  const visible = '.promotion-window.promotion-window--visible';
+  const windows = visibleOnly ? [visible] : [visible, '.promotion-window'];
+  const selectors = new Set<string>();
+  if (turnColor) {
+    for (const scope of windows) selectors.add(`${scope} .promotion-piece.${turnColor}${p}`);
+  }
+  for (const scope of windows) {
+    selectors.add(`${scope} .promotion-piece.w${p}`);
+    selectors.add(`${scope} .promotion-piece.b${p}`);
+    selectors.add(`${scope} [class*="${p}"]`);
+  }
+
   for (let attempt = 0; attempt < 10; attempt++) {
-    for (const sel of selectors) {
-      const el = document.querySelector(sel) as HTMLElement | null;
-      if (el) {
-        el.click();
-        return true;
-      }
+    if (game.getFEN() !== fenBefore) return;
+    for (const selector of selectors) {
+      const el = document.querySelector(selector);
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      if (!rect.width || !rect.height) continue;
+      await tap(el, { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });
+      return;
     }
     await sleep(25);
   }
-  return false;
 }
+
+function resolveUciForBoard(board: ChesscomBoardElement, uciMove: string): string {
+  // A castle can target either the king's destination or its rook's square.
+  const alternate: Record<string, string> = { g: 'h', h: 'g', c: 'a', a: 'c' };
+  let moves;
+  try {
+    moves = board.game?.getLegalMoves?.() ?? [];
+  } catch {
+    return uciMove;
+  }
+  if (moves.some((m) => m.from + m.to + (m.promotion ?? '') === uciMove)) return uciMove;
+  if (!/^e([18])[ghca]\1$/.test(uciMove)) return uciMove;
+  const from = uciMove.slice(0, 2);
+  const to = alternate[uciMove[2]] + uciMove[3];
+  const castle = moves.find((m) => m.from === from && m.to === to && m.piece?.toLowerCase() === 'k');
+  return castle ? castle.from + castle.to : uciMove;
+}
+
+const validUci = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
 
 export async function dispatchHumanizedMove(uciMove: string, instant = false): Promise<boolean> {
   const board = getBoardElement();
-  if (!board?.game || uciMove.length < 4) return false;
+  if (!board?.game || !validUci.test(uciMove)) return false;
+  const game = board.game;
+  if (game.isDragging?.()) return false;
+  const fenBefore = game.getFEN();
+  for (let waited = 0; waited < 350 && game.isAnimating?.(); waited += 25) {
+    await sleep(25);
+    if (game.isDragging?.() || game.getFEN() !== fenBefore || !board.isConnected) return false;
+  }
 
-  const fromSq = uciMove.slice(0, 2);
-  const toSq = uciMove.slice(2, 4);
-  const promo = uciMove.length > 4 ? uciMove[4] : undefined;
-
-  // On computer/analysis pages, direct move API handles promotions cleanly when instant.
+  const uci = resolveUciForBoard(board, uciMove);
+  const fromSq = uci.slice(0, 2);
+  const toSq = uci.slice(2, 4);
+  const promo = uci[4];
+  const turn = fenBefore.split(' ')[1] === 'b' ? 'b' : 'w';
   const isLocalBoard = ['/play/computer', '/analysis'].some((p) =>
     window.location.pathname.startsWith(p),
   );
   if (isLocalBoard && promo) {
-    board.game.move({ from: fromSq, to: toSq, promotion: promo, animate: true, userGenerated: true });
-    return true;
+    const result = game.move({ from: fromSq, to: toSq, promotion: promo, animate: true, userGenerated: true });
+    return game.getFEN() !== fenBefore || Boolean(result);
   }
 
   const from = squareToClientPoint(board, fromSq, instant ? 0.08 : 0.25);
   const to = squareToClientPoint(board, toSq, instant ? 0.08 : 0.25);
   if (!from || !to) return false;
 
-  const mkEvent = (type: string, pt: Point, buttons = 1, button = 0) =>
-    new PointerEvent(type, {
-      bubbles: true,
-      cancelable: true,
-      view: window,
-      clientX: pt.x,
-      clientY: pt.y,
-      pointerId: 1,
-      pointerType: 'mouse',
-      isPrimary: true,
-      button,
-      buttons,
-    });
-
   if (instant) {
-    board.dispatchEvent(mkEvent('pointerdown', from, 1, 0));
-    await sleep(20);
-    board.dispatchEvent(mkEvent('pointerup', to, 0, 0));
+    await instantDrag(board, from, to);
   } else {
     const steps = 6 + Math.floor(Math.random() * 6);
     const path = buildBezierPath(from, to, steps);
-    board.dispatchEvent(mkEvent('pointermove', from, 0, 0));
+    pointer(board, 'pointermove', from, 0);
     await sleep(12 + Math.random() * 14);
-    board.dispatchEvent(mkEvent('pointerdown', from, 1, 0));
+    if (game.isDragging?.() || game.getFEN() !== fenBefore) return false;
+    pointer(board, 'pointerdown', from, 1);
     await sleep(35 + Math.random() * 55);
     for (let i = 1; i < path.length; i++) {
-      board.dispatchEvent(mkEvent('pointermove', path[i], 1, 0));
+      pointer(board, 'pointermove', path[i], 1);
       await sleep(8 + Math.random() * 9);
     }
-    board.dispatchEvent(mkEvent('pointerup', to, 0, 0));
+    pointer(board, 'pointerup', to, 0);
   }
 
-  if (promo) {
-    const clicked = await clickPromotionPiece(promo);
-    if (!clicked && isLocalBoard) {
-      board.game.move({ from: fromSq, to: toSq, promotion: promo, animate: false, userGenerated: true });
-    }
-  }
-  return true;
+  if (promo) await clickPromotionPiece(promo, turn, game, fenBefore);
+  await sleep(35);
+  if (game.getFEN() !== fenBefore) return true;
+  if (game.isDragging?.() || !board.isConnected) return false;
+
+  await tap(board, from);
+  await sleep(30);
+  if (game.getFEN() !== fenBefore) return true;
+  if (game.isDragging?.() || !board.isConnected) return false;
+  await tap(board, to);
+  if (promo) await clickPromotionPiece(promo, turn, game, fenBefore);
+  await sleep(35);
+  return game.getFEN() !== fenBefore;
 }
 
-/** Cancel any queued Chess.com premove by right-clicking on the board. */
+export async function dispatchPremove(uciMove: string, expectedFen?: string): Promise<boolean> {
+  const board = getBoardElement();
+  if (!board?.game || !validUci.test(uciMove)) return false;
+  const game = board.game;
+  if (game.isDragging?.() || !board.isConnected) return false;
+  const fenBefore = game.getFEN();
+  if (expectedFen !== undefined && fenBefore !== expectedFen) return false;
+
+  for (let waited = 0; waited < 350 && game.isAnimating?.(); waited += 25) {
+    await sleep(25);
+    const currentFen = game.getFEN();
+    if (
+      game.isDragging?.() ||
+      !board.isConnected ||
+      currentFen !== fenBefore ||
+      (expectedFen !== undefined && currentFen !== expectedFen)
+    ) {
+      return false;
+    }
+  }
+
+  const uci = resolveUciForBoard(board, uciMove);
+  const from = squareToClientPoint(board, uci.slice(0, 2), 0.08);
+  const to = squareToClientPoint(board, uci.slice(2, 4), 0.08);
+  if (!from || !to) return false;
+  const promo = uci[4];
+  const promoColor = uci[3] === '8' ? 'w' : 'b';
+  const queued = () => (game.premoves?.getQueue?.()?.length ?? 0) > 0;
+  if (queued()) cancelOnBoard(board);
+
+  await instantDrag(board, from, to);
+  if (promo) {
+    await clickPromotionPiece(promo, promoColor, game, fenBefore, true);
+  }
+  await sleep(35);
+  if (queued() || game.getFEN() !== fenBefore) return true;
+  if (
+    game.isDragging?.() ||
+    !board.isConnected ||
+    (expectedFen !== undefined && game.getFEN() !== expectedFen)
+  ) {
+    return false;
+  }
+
+  await tap(board, from);
+  await sleep(30);
+  if (queued() || game.getFEN() !== fenBefore) return true;
+  if (game.isDragging?.() || !board.isConnected) return false;
+  await tap(board, to);
+  if (promo) {
+    await clickPromotionPiece(promo, promoColor, game, fenBefore, true);
+  }
+  await sleep(35);
+  return queued() || game.getFEN() !== fenBefore;
+}
+
 export function cancelQueuedPremove(): void {
   const board = getBoardElement();
-  if (!board) return;
+  if (board) cancelOnBoard(board);
+}
+
+function cancelOnBoard(board: ChesscomBoardElement): void {
+  const premoves = board.game?.premoves;
+  if (premoves?.cancel) {
+    premoves.cancel();
+    if (!premoves.getQueue?.()?.length) return;
+  }
   const rect = board.getBoundingClientRect();
   const cx = rect.left + rect.width * 0.5;
   const cy = rect.top + rect.height * 0.5;

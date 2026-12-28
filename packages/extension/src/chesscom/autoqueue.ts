@@ -1,5 +1,38 @@
 //! Fixed autoqueue state machine (resolves original Chesshook's NaN retry bug).
 
+function isAvailable(element: HTMLElement): boolean {
+  const visibility = element.ownerDocument.defaultView?.getComputedStyle(element).visibility;
+  return (
+    !element.matches(':disabled, [disabled], [aria-disabled="true"]') &&
+    element.getClientRects().length > 0 &&
+    visibility !== 'hidden' &&
+    visibility !== 'collapse'
+  );
+}
+
+export function findAutoQueueTarget(doc: Document): HTMLElement | null {
+  const modalButton = Array.from(
+    doc.querySelectorAll<HTMLElement>('[data-cy="game-over-modal-new-game-button"]'),
+  ).find(isAvailable);
+  if (modalButton) return modalButton;
+
+  const modalPrimary = Array.from(
+    doc.querySelectorAll<HTMLButtonElement>('[class*="game-over"] button[class*="cc-button-primary"]'),
+  ).find((button) => /new\b|play again/i.test(button.textContent ?? '') && isAvailable(button));
+  if (modalPrimary) return modalPrimary;
+
+  const tab = Array.from(doc.querySelectorAll<HTMLElement>('[data-tab="newGame"]')).find(isAvailable);
+  if (tab && !tab.classList.contains('tabs-active')) return tab;
+
+  const startButtons = Array.from(
+    doc.querySelectorAll<HTMLButtonElement>(
+      '.new-game-primary button[class*="cc-button-primary"], .create-game-component button[class*="cc-button-primary"]',
+    ),
+  ).filter(isAvailable);
+
+  return startButtons.find((button) => /start game|play|new/i.test(button.textContent ?? '')) ?? startButtons[0] ?? null;
+}
+
 export class AutoQueue {
   private lastGamePath: string | null = null;
   private attempts = 0;
@@ -12,7 +45,8 @@ export class AutoQueue {
   }
 
   tryRequeue(enabled: boolean, gameOver: boolean): void {
-    if (!enabled || !gameOver) {
+    const path = window.location.pathname;
+    if (!enabled || !gameOver || !/^\/(?:game\/|(?:play\/online|live)(?:\/|$))/.test(path)) {
       this.reset();
       return;
     }
@@ -20,7 +54,6 @@ export class AutoQueue {
     const now = Date.now();
     if (now - this.lastAttemptMs < 1200) return;
 
-    const path = window.location.pathname;
     if (this.lastGamePath !== path) {
       this.lastGamePath = path;
       this.attempts = 0;
@@ -30,20 +63,6 @@ export class AutoQueue {
     this.lastAttemptMs = now;
     this.attempts += 1;
 
-    // Resilient selector set for "New Game" tab + Play button.
-    const directNewBtn = document.querySelector(
-      '[data-cy="game-over-modal-new-game-button"], button[data-tab="newGame"]',
-    ) as HTMLElement | null;
-    if (directNewBtn) {
-      directNewBtn.click();
-      return;
-    }
-
-    const newTab = document.querySelector('div.tabs-tab:nth-child(2)') as HTMLElement | null;
-    newTab?.click();
-    const startBtn = document.querySelector(
-      '.create-game-component > button:nth-child(2), .create-game-component button.cc-button-primary',
-    ) as HTMLElement | null;
-    startBtn?.click();
+    findAutoQueueTarget(document)?.click();
   }
 }

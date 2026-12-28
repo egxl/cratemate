@@ -1,7 +1,8 @@
 //! Event-driven adapter around Chess.com's `<wc-chess-board>` component.
 //! Replaces Chesshook's 20ms `setInterval` loop with board events + MutationObserver + 250ms drift check.
 
-import { detectTimeControl, type ClockState, type TimeControlCategory } from '@cratemate/shared';
+import { detectTimeControl, type ClockState } from '@cratemate/shared';
+import type { BoardStatePayload } from '../ui/messages';
 
 export interface ChesscomLegalMove {
   from: string;
@@ -18,9 +19,17 @@ export interface ChesscomBoardElement extends HTMLElement {
     getFEN(): string;
     getLegalMoves(): ChesscomLegalMove[];
     getPlayingAs(): number; // 1 = white, 2 = black
-    getOptions(): { flipped?: boolean };
+    getOptions(): { flipped?: boolean; autoPromote?: boolean; moveMethod?: string };
+    getMode?(): { name?: string } | null;
+    isGameOver?(): boolean;
+    isAnimating?(): boolean;
+    isDragging?(): boolean;
+    getHeaders?(): Record<string, string> | null;
     getPositionInfo(): { gameOver?: boolean };
-    getLastMove?(): { from: string; to: string; promotion?: string } | null;
+    getLastMove?(): { from: string; to: string; promotion?: string; beforeFen?: string; ply?: number } | null;
+    getCurrentFullLine?(): Array<{ from?: string; to?: string; promotion?: string }> | null;
+    times?: { get(): number[] };
+    premoves?: { cancel?(): void; getQueue?(): unknown[] };
     getHistoryFENs?(): string[];
     getJCEGameCopy?(): { threats(): { pins: string[]; undefended: string[]; underdefended: string[]; mates: string[] } };
     timeControl?: { get(): { baseTime: number; increment: number } | null };
@@ -37,22 +46,25 @@ export interface ChesscomBoardElement extends HTMLElement {
   };
 }
 
-export interface BoardSnapshot {
-  fen: string;
-  turn: 'w' | 'b';
-  playingAs: 'w' | 'b' | null;
+export interface BoardSnapshot extends BoardStatePayload {
   flipped: boolean;
-  gameOver: boolean;
   pathname: string;
-  clocks: ClockState | null;
-  timeControl: TimeControlCategory;
-  lastMoveUci: string | null;
-  plyCount: number;
   legalMoves: ChesscomLegalMove[];
 }
 
 export function getBoardElement(): ChesscomBoardElement | null {
-  return document.querySelector('wc-chess-board') as ChesscomBoardElement | null;
+  let best: ChesscomBoardElement | null = null;
+  let largestArea = 0;
+  for (const board of document.querySelectorAll<ChesscomBoardElement>('wc-chess-board')) {
+    if (!board.isConnected || !board.game) continue;
+    const { width, height } = board.getBoundingClientRect();
+    const area = width * height;
+    if (!best || area > largestArea) {
+      best = board;
+      largestArea = area;
+    }
+  }
+  return best;
 }
 
 function parseClockText(text: string | null | undefined): number | null {
@@ -69,49 +81,69 @@ function parseClockText(text: string | null | undefined): number | null {
 
 function readClocksFromDomOrGame(
   board: ChesscomBoardElement,
-  playingAs: 'w' | 'b' | null,
+  flipped: boolean,
 ): { clocks: ClockState | null; baseTimeMs?: number; incMs?: number } {
   const tc = board.game?.timeControl?.get?.();
-  const baseTimeMs = tc?.baseTime;
-  const incMs = tc?.increment ?? 0;
-
-  // Prefer live clock DOM elements when visible (accurate even with premoves/lag).
-  const bottomEl = document.querySelector('.clock-bottom .clock-time-monospace');
-  const topEl = document.querySelector('.clock-top .clock-time-monospace');
-  const bottomMs = parseClockText(bottomEl?.textContent);
-  const topMs = parseClockText(topEl?.textContent);
-
-  if (bottomMs !== null && topMs !== null) {
-    const isBlackPerspective = playingAs === 'b' || Boolean(board.game?.getOptions?.().flipped);
+  const baseTimeMs = typeof tc?.baseTime === 'number' && Number.isFinite(tc.baseTime) ? tc.baseTime : undefined;
+  const incMs = typeof tc?.increment === 'number' && Number.isFinite(tc.increment) ? Math.max(0, Math.round(tc.increment)) : 0;
+  const withClocks = (white: number, black: number) => {
+    if (!Number.isFinite(white) || !Number.isFinite(black)) {
+      return { clocks: null, baseTimeMs, incMs };
+    }
     return {
       clocks: {
-        wtime_ms: isBlackPerspective ? topMs : bottomMs,
-        btime_ms: isBlackPerspective ? bottomMs : topMs,
+        wtime_ms: Math.max(0, Math.round(white)),
+        btime_ms: Math.max(0, Math.round(black)),
         winc_ms: incMs,
         binc_ms: incMs,
       },
       baseTimeMs,
       incMs,
     };
+  };
+  const readClock = (side: string) =>
+    parseClockText(document.querySelector(`.clock-${side} .clock-time-monospace`)?.textContent);
+
+  const white = readClock('white');
+  const black = readClock('black');
+  if (white !== null && black !== null) return withClocks(white, black);
+
+  const bottom = readClock('bottom');
+  const top = readClock('top');
+  if (bottom !== null && top !== null) {
+    return flipped ? withClocks(top, bottom) : withClocks(bottom, top);
+  }
+
+  // Remaining deciseconds alternate by color, starting with White.
+  // Untimed bot/analysis boards return arrays of `undefined`/`null`, so validate numeric entries.
+  const times = board.game?.times?.get?.();
+  if (times?.length) {
+    const lastPair = Math.floor((times.length - 1) / 2) * 2;
+    const lastBlack = times.length % 2 === 0 ? times.length - 1 : times.length - 2;
+    const rawW = times[lastPair];
+    const rawB = lastBlack < 0 ? (baseTimeMs !== undefined ? baseTimeMs / 100 : undefined) : times[lastBlack];
+    if (typeof rawW === 'number' && Number.isFinite(rawW) && typeof rawB === 'number' && Number.isFinite(rawB)) {
+      return withClocks(rawW * 100, rawB * 100);
+    }
   }
 
   // Fallback to game timestamps calculation.
-  if (tc && board.game?.timestamps?.get) {
-    let wtime = tc.baseTime;
-    let btime = tc.baseTime;
+  if (baseTimeMs !== undefined && board.game?.timestamps?.get) {
+    let wtime = baseTimeMs;
+    let btime = baseTimeMs;
     const timestamps = board.game.timestamps.get();
+    let hasValid = false;
     for (let i = 0; i < timestamps.length; i++) {
+      const ts = timestamps[i];
+      if (typeof ts !== 'number' || !Number.isFinite(ts)) continue;
+      hasValid = true;
       if (i % 2 === 0) {
-        wtime = Math.max(0, wtime - timestamps[i] * 100 + incMs);
+        wtime = Math.max(0, wtime - ts * 100 + incMs);
       } else {
-        btime = Math.max(0, btime - timestamps[i] * 100 + incMs);
+        btime = Math.max(0, btime - ts * 100 + incMs);
       }
     }
-    return {
-      clocks: { wtime_ms: wtime, btime_ms: btime, winc_ms: incMs, binc_ms: incMs },
-      baseTimeMs,
-      incMs,
-    };
+    if (hasValid) return withClocks(wtime, btime);
   }
 
   return { clocks: null, baseTimeMs, incMs };
@@ -127,15 +159,21 @@ export function readBoardSnapshot(board: ChesscomBoardElement | null): BoardSnap
   const rawPlaying = board.game.getPlayingAs?.();
   const playingAs: 'w' | 'b' | null = rawPlaying === 1 ? 'w' : rawPlaying === 2 ? 'b' : null;
   const flipped = Boolean(board.game.getOptions?.().flipped);
-  const gameOver = Boolean(board.game.getPositionInfo?.().gameOver);
+  const boardMode = board.game.getMode?.()?.name ?? 'playing';
+  const gameOver = Boolean(board.game.isGameOver?.() || board.game.getPositionInfo?.().gameOver);
   const fullMove = parseInt(parts[5] || '1', 10);
-  const plyCount = Math.max(0, (fullMove - 1) * 2 + (turn === 'b' ? 1 : 0));
 
   const last = board.game.getLastMove?.();
+  const plyCount = typeof last?.ply === 'number'
+    ? last.ply
+    : Math.max(0, (fullMove - 1) * 2 + (turn === 'b' ? 1 : 0));
+  const historyUci = (board.game.getCurrentFullLine?.() ?? [])
+    .filter((m) => m.from && m.to)
+    .map((m) => `${m.from}${m.to}${m.promotion ?? ''}`);
   const lastMoveUci =
     last && last.from && last.to ? `${last.from}${last.to}${last.promotion ?? ''}` : null;
 
-  const { clocks, baseTimeMs, incMs } = readClocksFromDomOrGame(board, playingAs);
+  const { clocks, baseTimeMs, incMs } = readClocksFromDomOrGame(board, flipped);
   const pathname = window.location.pathname;
   const timeControl = detectTimeControl(pathname, baseTimeMs, incMs);
 
@@ -150,6 +188,9 @@ export function readBoardSnapshot(board: ChesscomBoardElement | null): BoardSnap
     fen,
     turn,
     playingAs,
+    boardMode,
+    prevFen: last?.beforeFen ?? null,
+    historyUci,
     flipped,
     gameOver,
     pathname,
@@ -160,6 +201,11 @@ export function readBoardSnapshot(board: ChesscomBoardElement | null): BoardSnap
     legalMoves,
   };
 }
+
+const BOARD_EVENTS = [
+  'Move', 'Load', 'Reset', 'ResetGame', 'Create', 'GameOver', 'ModeChanged',
+  'UpdateOptions', 'Undo', 'SelectNode', 'MoveForward', 'MoveBackward',
+];
 
 export class BoardWatcher {
   private lastKey = '';
@@ -203,7 +249,7 @@ export class BoardWatcher {
 
   private detachBoard(): void {
     if (this.attachedBoard?.game?.off) {
-      for (const evt of ['Move', 'Load', 'Reset', 'GameOver', 'ModeChanged']) {
+      for (const evt of BOARD_EVENTS) {
         try {
           this.attachedBoard.game.off(evt, this.boundEmit);
         } catch {
@@ -212,15 +258,18 @@ export class BoardWatcher {
       }
     }
     this.attachedBoard = null;
+    this.prevFen = null;
+    this.lastKey = '';
   }
 
   private tryAttach(): void {
     const board = getBoardElement();
-    if (!board?.game || board === this.attachedBoard) return;
+    if (board === this.attachedBoard) return;
     this.detachBoard();
+    if (!board?.game) return;
     this.attachedBoard = board;
     if (board.game.on) {
-      for (const evt of ['Move', 'Load', 'Reset', 'GameOver', 'ModeChanged']) {
+      for (const evt of BOARD_EVENTS) {
         try {
           board.game.on(evt, this.boundEmit);
         } catch {
@@ -234,9 +283,9 @@ export class BoardWatcher {
   private emitIfChanged(): void {
     const snap = readBoardSnapshot(this.attachedBoard);
     if (!snap) return;
-    const key = `${snap.fen}|${snap.gameOver}|${snap.flipped}|${snap.pathname}`;
+    const key = [snap.fen, snap.gameOver, snap.flipped, snap.pathname, snap.boardMode, snap.playingAs].join('|');
     if (key === this.lastKey) return;
-    const prev = this.prevFen;
+    const prev = snap.prevFen ?? (snap.plyCount > 0 ? this.prevFen : null);
     this.prevFen = snap.fen;
     this.lastKey = key;
     this.onChange(snap, prev);

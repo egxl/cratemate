@@ -8,6 +8,7 @@ export interface InterceptedPuzzle {
   fen: string;
   moves: DecodedMove[];
   rawMoves?: unknown[];
+  apiOrigin?: string;
 }
 
 const PUZZLE_ALLOWLIST = [
@@ -21,14 +22,24 @@ function isAllowlistedPath(pathname: string): boolean {
   return PUZZLE_ALLOWLIST.some((re) => re.test(pathname));
 }
 
-function parsePuzzlePayload(pathname: string, body: any): InterceptedPuzzle[] {
+export function parsePuzzlePayload(
+  pathname: string,
+  body: any,
+  apiOrigin?: string,
+): InterceptedPuzzle[] {
   const results: InterceptedPuzzle[] = [];
 
   if (pathname === '/rpc/chesscom.puzzles.v1.PuzzleService/GetNextRated') {
     const puzzle = body?.userPuzzle?.puzzle;
     if (!puzzle) return results;
     const fenMatch = typeof puzzle.pgn === 'string' ? puzzle.pgn.match(/\[FEN "(.+?)"\]/) : null;
-    const fen = fenMatch?.[1];
+    const fallbackFen =
+      typeof puzzle.fen4 === 'string' && puzzle.fen4.trim().length > 0
+        ? puzzle.fen4.trim().split(/\s+/).length === 4
+          ? `${puzzle.fen4.trim()} 0 1`
+          : puzzle.fen4.trim()
+        : null;
+    const fen = fenMatch?.[1] ?? fallbackFen;
     if (!fen) return results;
 
     const moves: DecodedMove[] = [];
@@ -56,7 +67,7 @@ function parsePuzzlePayload(pathname: string, body: any): InterceptedPuzzle[] {
       }
     }
 
-    results.push({ id: String(puzzle.legacyPuzzleId ?? ''), fen, moves, rawMoves });
+    results.push({ id: String(puzzle.legacyPuzzleId ?? ''), fen, moves, rawMoves, apiOrigin });
     return results;
   }
 
@@ -71,20 +82,20 @@ function parsePuzzlePayload(pathname: string, body: any): InterceptedPuzzle[] {
           if (sm?.counter) moves.push(...decodeTCN(sm.counter));
         }
       }
-      results.push({ fen: puzzle.initialFen, moves });
+      results.push({ fen: puzzle.initialFen, moves, apiOrigin });
     }
     return results;
   }
 
   if (pathname === '/callback/tactics/rated/next' && body?.initialFen && body?.tcnMoveList) {
-    results.push({ fen: body.initialFen, moves: decodeTCN(body.tcnMoveList) });
+    results.push({ fen: body.initialFen, moves: decodeTCN(body.tcnMoveList), apiOrigin });
     return results;
   }
 
   if (pathname === '/callback/tactics/challenge/puzzles' && Array.isArray(body?.puzzles)) {
     for (const puzzle of body.puzzles) {
       if (puzzle?.initialFen && puzzle?.tcnMoveList) {
-        results.push({ fen: puzzle.initialFen, moves: decodeTCN(puzzle.tcnMoveList) });
+        results.push({ fen: puzzle.initialFen, moves: decodeTCN(puzzle.tcnMoveList), apiOrigin });
       }
     }
   }
@@ -95,9 +106,9 @@ function parsePuzzlePayload(pathname: string, body: any): InterceptedPuzzle[] {
 export function installNetworkHook(onPuzzles: (puzzles: InterceptedPuzzle[]) => void): void {
   const safeHandle = (rawUrl: string, body: unknown) => {
     try {
-      const pathname = new URL(rawUrl, window.location.origin).pathname;
-      if (!isAllowlistedPath(pathname)) return;
-      const parsed = parsePuzzlePayload(pathname, body);
+      const parsedUrl = new URL(rawUrl, window.location.origin);
+      if (!isAllowlistedPath(parsedUrl.pathname)) return;
+      const parsed = parsePuzzlePayload(parsedUrl.pathname, body, parsedUrl.origin);
       if (parsed.length > 0) onPuzzles(parsed);
     } catch {
       // Ignore malformed URLs or unrelated payloads silently.
