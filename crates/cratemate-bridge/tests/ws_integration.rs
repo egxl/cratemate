@@ -68,6 +68,9 @@ async fn accepts_extension_origin_and_serves_cccp_recommendation() {
         fen: "rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2".into(),
         history_uci: vec![],
         strategy: StrategySpec::Cccp,
+        threads: None,
+        hash_mb: None,
+        max_movetime_ms: None,
         arena: None,
         clocks: None,
         continuous: false,
@@ -77,6 +80,13 @@ async fn accepts_extension_origin_and_serves_cccp_recommendation() {
         quality_enabled: false,
         last_move: None,
     };
+    let mut invalid = serde_json::to_value(&analyze).unwrap();
+    invalid["max_movetime_ms"] = 0.into();
+    ws.send(Message::Text(invalid.to_string().into())).await.unwrap();
+    let frame = ws.next().await.unwrap().unwrap();
+    let error: ServerMessage = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert!(matches!(error, ServerMessage::Error { message, .. } if message.contains("max_movetime_ms")));
+
     ws.send(Message::Text(serde_json::to_string(&analyze).unwrap().into()))
         .await
         .unwrap();
@@ -158,6 +168,9 @@ async fn ponder_fast_path_approves_forced_reply_mate_without_engine() {
     // Black King on h8 in check from Ra8: ONLY legal move is h8h7.
     // After h8h7, White has immediate checkmate b1h1 (Rh1#).
     let ponder = ClientMessage::Ponder {
+        threads: Some(1),
+        hash_mb: Some(32),
+        max_movetime_ms: Some(100),
         request_id: 99,
         tab_id: 1,
         fen: "R6k/5K2/8/8/8/8/8/1R6 b - - 0 1".into(),

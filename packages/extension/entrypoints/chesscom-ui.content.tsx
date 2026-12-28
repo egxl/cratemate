@@ -3,6 +3,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { DEFAULT_CONFIG } from '@cratemate/shared';
 import { App } from '../src/ui/App';
 import { EvalBar } from '../src/ui/EvalBar';
+import { clampHudPosition, HUD_POSITION_STORAGE_KEY, parseHudPosition, type HudPosition } from '../src/ui/hud-position';
 import {
   decodeBridgeDetail,
   encodeBridgeDetail,
@@ -195,11 +196,55 @@ export default defineContentScript({
         rootEl.style.position = 'fixed';
         rootEl.style.top = '16px';
         rootEl.style.right = '16px';
+        rootEl.style.width = 'max-content';
+        rootEl.style.maxWidth = 'calc(100vw - 24px)';
         rootEl.style.zIndex = '2147483640';
         rootEl.style.display = 'flex';
         rootEl.style.alignItems = 'flex-start';
         rootEl.style.gap = '8px';
         container.appendChild(rootEl);
+
+        let hudPosition: HudPosition | null = null;
+        let drag: { pointerId: number; x: number; y: number; left: number; top: number } | null = null;
+        const saveHudPosition = () => {
+          void browser.storage.local.set({ [HUD_POSITION_STORAGE_KEY]: hudPosition });
+        };
+        const applyHudPosition = (position: HudPosition | null) => {
+          if (!position) {
+            hudPosition = null;
+            rootEl.style.left = 'auto';
+            rootEl.style.right = '16px';
+            rootEl.style.top = '16px';
+            return;
+          }
+          rootEl.style.right = 'auto';
+          hudPosition = clampHudPosition(position, rootEl.getBoundingClientRect(), {
+            width: window.innerWidth,
+            height: window.innerHeight,
+          });
+          rootEl.style.left = `${hudPosition.left}px`;
+          rootEl.style.top = `${hudPosition.top}px`;
+        };
+        void browser.storage.local.get(HUD_POSITION_STORAGE_KEY).then((stored) => {
+          const saved = parseHudPosition(stored[HUD_POSITION_STORAGE_KEY]);
+          if (saved && !drag && !hudPosition) applyHudPosition(saved);
+        });
+        const onPointerMove = (event: PointerEvent) => {
+          if (!drag || event.pointerId !== drag.pointerId) return;
+          applyHudPosition({ left: drag.left + event.clientX - drag.x, top: drag.top + event.clientY - drag.y });
+        };
+        const onPointerUp = (event: PointerEvent) => {
+          if (!drag || event.pointerId !== drag.pointerId) return;
+          drag = null;
+          saveHudPosition();
+        };
+        const onResize = () => applyHudPosition(hudPosition);
+        window.addEventListener('pointermove', onPointerMove);
+        window.addEventListener('pointerup', onPointerUp);
+        window.addEventListener('pointercancel', onPointerUp);
+        window.addEventListener('resize', onResize);
+        const resizeObserver = new ResizeObserver(() => applyHudPosition(hudPosition));
+        resizeObserver.observe(rootEl);
 
         function HudContainer() {
           const [s, setS] = useState<SharedState>(latestState);
@@ -219,12 +264,42 @@ export default defineContentScript({
               {s.config.evalBarEnabled && !s.config.hudCollapsed && (
                 <EvalBar score={s.primaryScore} turn={s.turn} />
               )}
-              <App state={s} variant="hud" onCommand={sendCommand} />
+              <App
+                state={s}
+                variant="hud"
+                onCommand={sendCommand}
+                onHudDragStart={(event) => {
+                  const target = event.target as HTMLElement;
+                  if (target.closest('button, input, select, textarea, a')) return;
+                  if (event.button !== 0 || !event.isPrimary) return;
+                  event.preventDefault();
+                  rootEl.setPointerCapture(event.pointerId);
+                  const rect = rootEl.getBoundingClientRect();
+                  drag = {
+                    pointerId: event.pointerId,
+                    x: event.clientX,
+                    y: event.clientY,
+                    left: rect.left,
+                    top: rect.top,
+                  };
+                }}
+                onResetHudPosition={() => {
+                  applyHudPosition(null);
+                  void browser.storage.local.remove(HUD_POSITION_STORAGE_KEY);
+                }}
+              />
             </>
           );
         }
 
         render(<HudContainer />, rootEl);
+        ctx.onInvalidated(() => {
+          window.removeEventListener('pointermove', onPointerMove);
+          window.removeEventListener('pointerup', onPointerUp);
+          window.removeEventListener('pointercancel', onPointerUp);
+          window.removeEventListener('resize', onResize);
+          resizeObserver.disconnect();
+        });
         return rootEl;
       },
       onRemove(el) {

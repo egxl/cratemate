@@ -10,6 +10,7 @@ import {
   type StrategySpec,
   type TimeControlCategory,
 } from '@cratemate/shared';
+import { nativeOverrides } from '../src/resources';
 import { computeSearchMovetimeMs } from '../src/chesscom/search-timing';
 import { WasmFallbackEngine } from '../src/fallback/wasm-engine';
 import type { BoardStatePayload, LogEntry, SharedState, UiCommand } from '../src/ui/messages';
@@ -19,6 +20,7 @@ const ANALYSIS_KEYS: (keyof CratemateConfig)[] = [
   'backendPreference', 'strategy', 'primaryEngineId', 'eloCap', 'humanizedTopN', 'humanizedThresholdCp',
   'humanizedTemperature', 'equalizerMaxMultiPv', 'worstfishPerMoveMs', 'worstfishMinMs',
   'worstfishMaxMs', 'continuousAnalysis', 'useBook', 'useSyzygy', 'wasmFallbackEnabled',
+  'nativeThreads', 'nativeHashMb', 'nativeMaxMs', 'wasmHashMb', 'wasmMaxMs',
   'arenaEnabled', 'arenaEngineId', 'arenaStrategy', 'playingAs', 'ponderPreview',
   'premoveMode', 'premoveMinGapCp', 'premoveLowTimeMs', 'profileAutoDetect',
   'multiPvArrows', 'moveQualityBadges', 'legitMode', 'autoMove',
@@ -387,7 +389,7 @@ export default defineBackground(() => {
 
   const persistConfig = async (patch: Partial<CratemateConfig>) => {
     const previous = config;
-    config = { ...config, ...patch };
+    config = normalizeConfig({ ...config, ...patch });
     if (patch.legitMode) {
       config.autoMove = false;
       config.premoveMode = 'off';
@@ -539,14 +541,22 @@ export default defineBackground(() => {
       wasmFallback.stop();
       sendBridge({ type: 'stop', tab_id: tabId });
       if (!analysis && !observing && shouldUseBridge() && (config.ponderPreview || config.premoveMode !== 'off')) {
+        const premoveMode = toPremoveMode(config);
+        if (
+          premoveMode.mode === 'low_time' && payload.boardMode === 'playing' && payload.timeControl === 'bullet' &&
+          config.primaryEngineId === 'drawfish' && config.strategy === 'best'
+        ) {
+          premoveMode.bullet_defense = true;
+        }
         requestFenMap.set(requestId, analyzedFen);
         sendBridge({
           type: 'ponder',
+          ...nativeOverrides(config, state.engines),
           request_id: requestId,
           tab_id: tabId,
           fen: payload.fen,
           clocks: safeClocks,
-          premove_mode: toPremoveMode(config),
+          premove_mode: premoveMode,
         });
       }
       broadcastState();
@@ -565,6 +575,7 @@ export default defineBackground(() => {
       wasmFallback.stop();
       sentToBridge = sendBridge({
         type: 'analyze',
+        ...nativeOverrides(config, state.engines),
         request_id: requestId,
         tab_id: tabId,
         fen: payload.fen,
@@ -602,6 +613,12 @@ export default defineBackground(() => {
         const movetimeMs = computeSearchMovetimeMs(config, prof.defaultMovetimeMs, timing);
         const isCurrent = () => requestFenMap.get(requestId) === analyzedFen && state.fen === analyzedFen;
         wasmFallback.search(analyzedFen, strategy, movetimeMs, {
+          hashMb: config.wasmHashMb, maxMs: config.wasmMaxMs,
+        }, {
+          onHash: (hash) => {
+            state.wasmHash = hash;
+            broadcastState();
+          },
           onInfo: (info) => {
             if (!isCurrent()) return;
             const existing = state.primaryPvs.filter((p) => p.multipv !== info.multipv);

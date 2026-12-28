@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
-use tokio::sync::{mpsc, Mutex};
+use anyhow::{Result, anyhow};
+use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::config::{BridgeConfig, EngineEntry};
@@ -23,6 +23,7 @@ pub enum SlotKey {
 pub struct ManagedSlot {
     engine_id: String,
     threads: u16,
+    hash_mb: u32,
     process: UciProcess,
 }
 
@@ -86,21 +87,30 @@ impl EnginePool {
         slot: SlotKey,
         engine_id: &str,
         threads_override: Option<u16>,
+        hash_override: Option<u32>,
     ) -> Result<(Arc<Mutex<ManagedSlot>>, String, mpsc::Receiver<()>)> {
         let entry = self.resolve_entry(engine_id)?;
         let desired_threads = threads_override.unwrap_or(entry.threads).max(1);
+        let desired_hash = hash_override.unwrap_or(entry.hash_mb);
 
         // Cancel any in-flight search on this slot BEFORE locking `existing`,
         // otherwise `existing.lock().await` deadlocks against `run_managed_search`.
         let (cancel_tx, cancel_rx) = mpsc::channel(1);
-        if let Some(prev) = self.cancel_senders.lock().await.insert(slot.clone(), cancel_tx) {
+        if let Some(prev) = self
+            .cancel_senders
+            .lock()
+            .await
+            .insert(slot.clone(), cancel_tx)
+        {
             let _ = prev.try_send(());
         }
 
         let needs_respawn = match self.slots.get(&slot) {
             Some(existing) => {
                 let guard = existing.lock().await;
-                guard.engine_id != entry.id || guard.threads != desired_threads
+                guard.engine_id != entry.id
+                    || guard.threads != desired_threads
+                    || guard.hash_mb != desired_hash
             }
             None => true,
         };
@@ -111,14 +121,25 @@ impl EnginePool {
                     managed.into_inner().process.shutdown().await;
                 }
             }
-            info!(slot = ?slot, engine = %entry.id, threads = desired_threads, "spawning UCI engine");
+            info!(slot = ?slot, engine = %entry.id, threads = desired_threads, hash_mb = desired_hash, "spawning UCI engine");
+            let syzygy_paths = if entry.id == "drawfish" {
+                &[]
+            } else {
+                self.config.syzygy.paths.as_slice()
+            };
+            // Explicit budgets take precedence over duplicate UCI options in the config.
+            let mut options = entry.uci_options.clone();
+            options.retain(|key, _| {
+                !(threads_override.is_some() && key.eq_ignore_ascii_case("Threads")
+                    || hash_override.is_some() && key.eq_ignore_ascii_case("Hash"))
+            });
             let process = UciProcess::spawn(
                 &entry.id,
                 &entry.path,
                 desired_threads,
-                entry.hash_mb,
-                &self.config.syzygy.paths,
-                &entry.uci_options,
+                desired_hash,
+                syzygy_paths,
+                &options,
             )
             .await?;
             let actual_id = entry.id.clone();
@@ -127,6 +148,7 @@ impl EnginePool {
                 Arc::new(Mutex::new(ManagedSlot {
                     engine_id: actual_id,
                     threads: desired_threads,
+                    hash_mb: desired_hash,
                     process,
                 })),
             );

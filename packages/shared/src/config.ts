@@ -36,6 +36,11 @@ export interface CratemateConfig {
   useBook: boolean;
   useSyzygy: boolean;
   wasmFallbackEnabled: boolean;
+  nativeThreads: number | null;
+  nativeHashMb: number | null;
+  nativeMaxMs: number | null;
+  wasmHashMb: number | null;
+  wasmMaxMs: number | null;
 
   // Arena secondary engine
   arenaEnabled: boolean;
@@ -53,6 +58,7 @@ export interface CratemateConfig {
   premoveMinGapCp: number;
   premoveLowTimeMs: number;
   autoQueue: boolean;
+  autoQueueDelaySeconds: number;
   profileAutoDetect: boolean;
 
   // Visuals
@@ -102,6 +108,11 @@ export const DEFAULT_CONFIG: CratemateConfig = {
   useBook: true,
   useSyzygy: true,
   wasmFallbackEnabled: true,
+  nativeThreads: null,
+  nativeHashMb: null,
+  nativeMaxMs: null,
+  wasmHashMb: null,
+  wasmMaxMs: null,
 
   arenaEnabled: false,
   arenaEngineId: 'drawfish',
@@ -117,6 +128,7 @@ export const DEFAULT_CONFIG: CratemateConfig = {
   premoveMinGapCp: 120,
   premoveLowTimeMs: 15000,
   autoQueue: false,
+  autoQueueDelaySeconds: 3,
   profileAutoDetect: true,
 
   uiMode: 'hud',
@@ -165,6 +177,17 @@ export function normalizeConfig(raw: Partial<CratemateConfig>): CratemateConfig 
     config.arenaStrategy = config.arenaStrategy === 'drawfish' ? 'best' : 'worstfish';
   }
 
+  if (!Number.isInteger(config.autoQueueDelaySeconds) || config.autoQueueDelaySeconds < 0 || config.autoQueueDelaySeconds > 60) {
+    config.autoQueueDelaySeconds = DEFAULT_CONFIG.autoQueueDelaySeconds;
+  }
+
+  for (const [key, min, max] of [
+    ['nativeThreads', 1, 256], ['nativeHashMb', 16, 65536], ['nativeMaxMs', 1, 60000],
+    ['wasmHashMb', 1, 512], ['wasmMaxMs', 1, 2500],
+  ] as const) {
+    const value = config[key];
+    if (value !== null && (!Number.isInteger(value) || value < min || value > max)) config[key] = null;
+  }
   return config;
 }
 

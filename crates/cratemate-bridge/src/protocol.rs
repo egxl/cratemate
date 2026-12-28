@@ -267,6 +267,8 @@ pub enum PremoveMode {
         threshold_ms: u64,
         #[serde(default = "default_aggressive_gap")]
         min_gap_cp: i32,
+        #[serde(default)]
+        bullet_defense: bool,
     },
 }
 
@@ -292,6 +294,13 @@ pub enum ClientMessage {
         #[serde(default)]
         history_uci: Vec<String>,
         strategy: StrategySpec,
+        /// Per-request UCI resource overrides. Omitted values use engines.toml defaults.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        threads: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash_mb: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_movetime_ms: Option<u64>,
         #[serde(default)]
         arena: Option<StrategySpec>,
         #[serde(default)]
@@ -311,6 +320,13 @@ pub enum ClientMessage {
         last_move: Option<LastMoveInfo>,
     },
     Ponder {
+        /// Per-request UCI resource overrides. Omitted values use engines.toml defaults.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        threads: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash_mb: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_movetime_ms: Option<u64>,
         request_id: u64,
         tab_id: u32,
         fen: String,
@@ -339,6 +355,10 @@ pub struct EngineSummary {
     pub exists: bool,
     pub threads: u16,
     pub hash_mb: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_threads: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hash_mb: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

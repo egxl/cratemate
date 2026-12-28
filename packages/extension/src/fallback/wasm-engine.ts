@@ -4,7 +4,17 @@
 
 import type { PvSummary, Score, StrategySpec } from '@cratemate/shared';
 
+export interface WasmHash {
+  min: number;
+  max: number;
+  standard: number;
+  applied: number;
+}
+
+type Resources = { hashMb: number | null; maxMs: number | null };
+
 export interface WasmSearchCallbacks {
+  onHash: (hash: WasmHash | null) => void;
   onInfo: (info: { depth: number; multipv: number; score: Score; pv: string[]; nps?: number }) => void;
   onDone: (bestMove: string, topPvs: PvSummary[]) => void;
   onError: (err: string) => void;
@@ -14,10 +24,12 @@ type PendingSearch = {
   fen: string;
   strategy: StrategySpec;
   movetimeMs: number;
+  resources: Resources;
   cb: WasmSearchCallbacks;
 };
 
 export class DirectWasmEngine {
+  private hash: WasmHash | null = null;
   private worker: Worker | null = null;
   private ready = false;
   private active = false;
@@ -31,7 +43,9 @@ export class DirectWasmEngine {
     try {
       const url = browser.runtime.getURL('/wasm/stockfish.js');
       const w = new Worker(url);
-      w.onmessage = (ev: MessageEvent<string>) => this.handleLine(String(ev.data ?? ''));
+      w.onmessage = (ev: MessageEvent<string>) => {
+        if (w === this.worker) String(ev.data ?? '').split(/\r?\n/).forEach(line => this.handleLine(line));
+      };
       w.onerror = (ev) => {
         const cb = this.pendingSearch?.cb ?? this.currentCallbacks;
         this.dispose();
@@ -52,6 +66,14 @@ export class DirectWasmEngine {
 
   private handleLine(line: string): void {
     const trimmed = line.trim();
+    const option = /^option name Hash type spin default (\d+) min (\d+) max (\d+)/i.exec(trimmed);
+    if (option) {
+      const [standard, min, max] = option.slice(1).map(Number);
+      if (min > 0 && min <= standard && standard <= max) {
+        this.hash = { min, max: Math.min(max, 512), standard, applied: standard };
+      }
+      return;
+    }
     if (trimmed === 'uciok') {
       this.worker?.postMessage('isready');
       return;
@@ -110,9 +132,9 @@ export class DirectWasmEngine {
     }
   }
 
-  search(fen: string, strategy: StrategySpec, movetimeMs: number, cb: WasmSearchCallbacks): void {
+  search(fen: string, strategy: StrategySpec, movetimeMs: number, resources: Resources, cb: WasmSearchCallbacks): void {
     this.stop();
-    this.pendingSearch = { fen, strategy, movetimeMs, cb };
+    this.pendingSearch = { fen, strategy, movetimeMs, resources, cb };
     this.ensureWorker();
     this.startPendingSearch();
   }
@@ -120,7 +142,7 @@ export class DirectWasmEngine {
   private startPendingSearch(): void {
     const w = this.worker;
     if (!w || !this.ready || this.active || !this.pendingSearch) return;
-    const { fen, strategy, movetimeMs, cb } = this.pendingSearch;
+    const { fen, strategy, movetimeMs, resources, cb } = this.pendingSearch;
     this.pendingSearch = null;
     this.pvs.clear();
     this.currentCallbacks = cb;
@@ -134,6 +156,15 @@ export class DirectWasmEngine {
           ? 8
           : 3;
 
+    if (this.hash) {
+      const { min, max, standard, applied } = this.hash;
+      const value = resources.hashMb == null ? standard : Math.max(min, Math.min(max, resources.hashMb));
+      if (value !== applied) {
+        w.postMessage(`setoption name Hash value ${value}`);
+        this.hash = { ...this.hash, applied: value };
+      }
+    }
+    cb.onHash(this.hash);
     w.postMessage(`setoption name MultiPV value ${multipv}`);
     if (strategy.kind === 'elo_capped') {
       w.postMessage('setoption name UCI_LimitStrength value true');
@@ -142,7 +173,7 @@ export class DirectWasmEngine {
       w.postMessage('setoption name UCI_LimitStrength value false');
     }
     w.postMessage(`position fen ${fen}`);
-    w.postMessage(`go movetime ${Math.max(150, Math.min(movetimeMs, 2500))}`);
+    w.postMessage(`go movetime ${Math.min(resources.maxMs ?? 2500, Math.max(150, movetimeMs), 2500)}`);
   }
 
   stop(): void {
@@ -159,6 +190,7 @@ export class DirectWasmEngine {
   dispose(): void {
     this.worker?.terminate();
     this.worker = null;
+    this.hash = null;
     this.ready = false;
     this.active = false;
     this.pendingSearch = null;
@@ -167,10 +199,11 @@ export class DirectWasmEngine {
 }
 
 export type WasmOffscreenCommand =
-  | { target: 'cratemate-offscreen'; type: 'WASM_SEARCH'; searchId: number; fen: string; strategy: StrategySpec; movetimeMs: number }
+  | { target: 'cratemate-offscreen'; type: 'WASM_SEARCH'; searchId: number; fen: string; strategy: StrategySpec; movetimeMs: number; resources: Resources }
   | { target: 'cratemate-offscreen'; type: 'WASM_STOP' | 'WASM_DISPOSE' };
 
 export type WasmOffscreenResult = { target: 'cratemate-bg'; searchId: number } & (
+  | { type: 'WASM_HASH'; hash: WasmHash | null }
   | { type: 'WASM_INFO'; info: Parameters<WasmSearchCallbacks['onInfo']>[0] }
   | { type: 'WASM_DONE'; bestMove: string; topPvs: PvSummary[] }
   | { type: 'WASM_ERROR'; error: string }
@@ -234,6 +267,9 @@ export class WasmFallbackEngine {
     if (!cb || msg?.target !== 'cratemate-bg' || msg.searchId !== this.activeSearchId) return;
 
     switch (msg.type) {
+      case 'WASM_HASH':
+        cb.onHash(msg.hash);
+        break;
       case 'WASM_INFO':
         this.ready = true;
         cb.onInfo(msg.info);
@@ -251,9 +287,9 @@ export class WasmFallbackEngine {
     }
   };
 
-  search(fen: string, strategy: StrategySpec, movetimeMs: number, cb: WasmSearchCallbacks): void {
+  search(fen: string, strategy: StrategySpec, movetimeMs: number, resources: Resources, cb: WasmSearchCallbacks): void {
     if (this.direct) {
-      this.direct.search(fen, strategy, movetimeMs, cb);
+      this.direct.search(fen, strategy, movetimeMs, resources, cb);
       return;
     }
     if (!this.listening) {
@@ -266,7 +302,7 @@ export class WasmFallbackEngine {
     void ensureOffscreen().then(() => {
       if (searchId !== this.activeSearchId) return;
       return browser.runtime.sendMessage({
-        target: 'cratemate-offscreen', type: 'WASM_SEARCH', searchId, fen, strategy, movetimeMs,
+        target: 'cratemate-offscreen', type: 'WASM_SEARCH', searchId, fen, strategy, movetimeMs, resources,
       } satisfies WasmOffscreenCommand);
     }).catch((err: unknown) => {
       if (searchId !== this.activeSearchId) return;

@@ -24,7 +24,7 @@ impl Default for BridgeConfig {
             server: ServerConfig::default(),
             book: BookConfig::default(),
             syzygy: SyzygyConfig::default(),
-            engines: vec![
+            engines: [
                 EngineEntry {
                     id: "stockfish".into(),
                     name: "Stockfish".into(),
@@ -41,7 +41,10 @@ impl Default for BridgeConfig {
                     hash_mb: 256,
                     uci_options: BTreeMap::new(),
                 },
-            ],
+            ]
+            .into_iter()
+            .chain(default_maia3_engines())
+            .collect(),
         }
     }
 }
@@ -134,6 +137,34 @@ pub fn default_config_path() -> PathBuf {
     cratemate_home().join("engines.toml")
 }
 
+pub fn maia3_venv_dir() -> PathBuf {
+    cratemate_home().join("venvs").join("maia3")
+}
+
+pub fn maia3_engine_binary(size: &str) -> PathBuf {
+    if cfg!(windows) {
+        maia3_venv_dir()
+            .join("Scripts")
+            .join(format!("maia3-{size}.exe"))
+    } else {
+        maia3_venv_dir().join("bin").join(format!("maia3-{size}"))
+    }
+}
+
+pub fn default_maia3_engines() -> Vec<EngineEntry> {
+    [("5m", "5M"), ("23m", "23M"), ("79m", "79M")]
+        .into_iter()
+        .map(|(size, label)| EngineEntry {
+            id: format!("maia3-{size}"),
+            name: format!("Maia-3 ({label})"),
+            path: maia3_engine_binary(size),
+            threads: default_threads(),
+            hash_mb: 256,
+            uci_options: BTreeMap::new(),
+        })
+        .collect()
+}
+
 pub fn expand_tilde(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
@@ -216,6 +247,36 @@ impl BridgeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_config_includes_maia3_engines() {
+        let cfg = BridgeConfig::default();
+        assert_eq!(cfg.engines[0].id, "stockfish");
+        assert_eq!(cfg.engines[1].id, "drawfish");
+
+        let (bin_dir, ext) = if cfg!(windows) {
+            ("Scripts", ".exe")
+        } else {
+            ("bin", "")
+        };
+        let expected_dir = cratemate_home().join("venvs").join("maia3").join(bin_dir);
+        for (index, (id, name)) in [
+            ("maia3-5m", "Maia-3 (5M)"),
+            ("maia3-23m", "Maia-3 (23M)"),
+            ("maia3-79m", "Maia-3 (79M)"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = &cfg.engines[index + 2];
+            assert_eq!(entry.id, id);
+            assert_eq!(entry.name, name);
+            assert_eq!(entry.path, expected_dir.join(format!("{id}{ext}")));
+            assert_eq!(entry.threads, default_threads());
+            assert_eq!(entry.hash_mb, 256);
+            assert!(entry.uci_options.is_empty());
+        }
+    }
 
     #[test]
     fn parses_sample_toml_and_normalizes_paths() {

@@ -10,6 +10,9 @@ use shakmaty::{Chess, Color, Position};
 
 use crate::protocol::{ClockState, PremoveMode, Score};
 use crate::strategy::parse_uci_move;
+use crate::uci::codec::ParsedInfo;
+
+pub(crate) const BULLET_PONDER_DEPTH: u16 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PremoveDecision {
@@ -17,6 +20,68 @@ pub struct PremoveDecision {
     pub reply_move: String,
     pub approved: bool,
     pub reason: String,
+}
+
+pub(crate) fn bullet_defense_active(
+    pos: &Chess,
+    clocks: Option<&ClockState>,
+    mode: &PremoveMode,
+) -> bool {
+    if !matches!(
+        mode,
+        PremoveMode::LowTime {
+            bullet_defense: true,
+            ..
+        }
+    ) {
+        return false;
+    }
+    clocks.is_some_and(|clocks| {
+        let (my_clock, opponent_clock) = match pos.turn() {
+            Color::White => (clocks.btime_ms, clocks.wtime_ms),
+            Color::Black => (clocks.wtime_ms, clocks.btime_ms),
+        };
+        (1..20_000).contains(&my_clock) && my_clock < opponent_clock
+    })
+}
+
+pub(crate) fn evaluate_shared_reply(
+    pos: &Chess,
+    pv1: &ParsedInfo,
+    pv2: Option<&ParsedInfo>,
+    bullet_defense: bool,
+) -> Option<PremoveDecision> {
+    let pv2 = pv2?;
+    if !bullet_defense
+        || pv1.is_bound
+        || pv2.is_bound
+        || pv1.depth != pv2.depth
+        || pv1.depth.unwrap_or(0) < BULLET_PONDER_DEPTH
+    {
+        return None;
+    }
+    let [opp_expected, reply, ..] = pv1.pv.as_slice() else {
+        return None;
+    };
+    let [opp_alternate, alternate_reply, ..] = pv2.pv.as_slice() else {
+        return None;
+    };
+    if opp_expected == opp_alternate || reply != alternate_reply {
+        return None;
+    }
+
+    for opponent_move in [opp_expected, opp_alternate] {
+        let mut after_opponent = pos.clone();
+        after_opponent.play_unchecked(parse_uci_move(pos, opponent_move).ok()?);
+        parse_uci_move(&after_opponent, reply).ok()?;
+    }
+
+    Some(PremoveDecision {
+        opp_expected: opp_expected.clone(),
+        reply_move: reply.clone(),
+        approved: true,
+        reason: "bullet_shared_reply".into(),
+    })
 }
 
 fn evaluate_safe_premove(
@@ -98,6 +163,7 @@ pub fn evaluate_premove(
         PremoveMode::LowTime {
             threshold_ms,
             min_gap_cp,
+            ..
         } => {
             // It is currently the opponent's turn, so "my" color is opposite of pos.turn().
             let my_clock = clocks.map(|c| match pos.turn() {
@@ -142,6 +208,80 @@ pub fn evaluate_premove(
 mod tests {
     use super::*;
     use crate::strategy::parse_fen;
+    use crate::uci::codec::{UciEvent, parse_line};
+
+    #[test]
+    fn bullet_defense_requires_a_live_clock_below_twenty_seconds_and_behind() {
+        let mode: PremoveMode =
+            serde_json::from_str(r#"{"mode":"low_time","bullet_defense":true}"#).unwrap();
+        let ordinary_low_time: PremoveMode =
+            serde_json::from_str(r#"{"mode":"low_time"}"#).unwrap();
+        let white_to_move = parse_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        let black_to_move = parse_fen("4k3/8/8/8/8/8/8/4K3 b - - 0 1").unwrap();
+        let mut clocks = ClockState {
+            wtime_ms: 25_000,
+            btime_ms: 19_999,
+            winc_ms: 0,
+            binc_ms: 0,
+        };
+
+        assert!(bullet_defense_active(&white_to_move, Some(&clocks), &mode));
+        assert!(!bullet_defense_active(&black_to_move, Some(&clocks), &mode));
+        assert!(!bullet_defense_active(&white_to_move, None, &mode));
+        assert!(!bullet_defense_active(
+            &white_to_move,
+            Some(&clocks),
+            &ordinary_low_time
+        ));
+        for (white_ms, black_ms) in [
+            (25_000, 20_000),
+            (19_999, 19_999),
+            (10_000, 15_000),
+            (25_000, 0),
+        ] {
+            clocks.wtime_ms = white_ms;
+            clocks.btime_ms = black_ms;
+            assert!(!bullet_defense_active(&white_to_move, Some(&clocks), &mode));
+        }
+        assert!(bullet_defense_active(
+            &black_to_move,
+            Some(&ClockState {
+                wtime_ms: 19_999,
+                btime_ms: 25_000,
+                ..clocks
+            }),
+            &mode
+        ));
+    }
+
+    #[test]
+    fn shared_bullet_reply_requires_two_complete_legal_lines() {
+        fn line(uci: &str) -> ParsedInfo {
+            let UciEvent::Info(info) = parse_line(uci) else {
+                panic!("expected a UCI info line");
+            };
+            info
+        }
+
+        let pos = parse_fen("4k3/8/2p5/3p4/4P3/2N5/8/4K3 w - - 0 1").unwrap();
+        let first = line("info depth 8 multipv 1 score cp 15 pv e4d5 c6d5");
+        let second = line("info depth 8 multipv 2 score cp 12 pv c3d5 c6d5");
+        let verdict = evaluate_shared_reply(&pos, &first, Some(&second), true).unwrap();
+        assert!(verdict.approved);
+        assert_eq!(verdict.reply_move, "c6d5");
+        assert_eq!(verdict.reason, "bullet_shared_reply");
+        assert!(evaluate_shared_reply(&pos, &first, Some(&second), false).is_none());
+        assert!(evaluate_shared_reply(&pos, &first, None, true).is_none());
+        for rejected in [
+            "info depth 7 multipv 2 score cp 12 pv c3d5 c6d5",
+            "info depth 8 multipv 2 score cp 12 lowerbound pv c3d5 c6d5",
+            "info depth 8 multipv 2 score cp 12 pv c3d5 e8f7",
+            "info depth 8 multipv 2 score cp 12 pv e4d5 c6d5",
+            "info depth 8 multipv 2 score cp 12 pv e4e5 c6d5",
+        ] {
+            assert!(evaluate_shared_reply(&pos, &first, Some(&line(rejected)), true).is_none());
+        }
+    }
 
     #[test]
     fn rejects_ambiguous_recapture_in_safe_mode() {
@@ -192,6 +332,7 @@ mod tests {
         let mode = PremoveMode::LowTime {
             threshold_ms: 15_000,
             min_gap_cp: 100,
+            bullet_defense: false,
         };
         let v_low = evaluate_premove(
             &pos,

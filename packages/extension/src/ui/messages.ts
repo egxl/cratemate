@@ -44,6 +44,7 @@ export interface LogEntry {
 }
 
 export interface SharedState {
+  wasmHash?: import('../fallback/wasm-engine').WasmHash | null;
   config: CratemateConfig;
   backend: EngineBackend;
   bridgeConnected: boolean;

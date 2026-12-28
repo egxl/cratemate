@@ -133,7 +133,14 @@ export default defineContentScript({
         } satisfies BoardStatePayload,
       });
       renderCurrentOverlay();
-      autoQueue.tryRequeue(config.autoQueue && !config.legitMode, snap.gameOver);
+      autoQueue.update(
+        config.autoQueue,
+        snap.gameOver,
+        snap.boardMode,
+        config.autoQueueDelaySeconds,
+        config.puzzleMode,
+        config.legitMode,
+      );
       void puzzleSolver.tick(config.puzzleMode && !config.legitMode);
     });
 
@@ -189,6 +196,13 @@ export default defineContentScript({
           lastState = detail.state as SharedState;
           config = lastState.config;
           isOwner = detail.isOwner !== false;
+          const currentBoard = config.autoQueue && !config.legitMode && !config.puzzleMode
+            ? readBoardSnapshot(getBoardElement()) : null;
+          if (currentBoard) {
+            autoQueue.update(config.autoQueue, currentBoard.gameOver, currentBoard.boardMode, config.autoQueueDelaySeconds, config.puzzleMode, config.legitMode);
+          } else {
+            autoQueue.reset();
+          }
           if (analysisCleared || !isOwner || config.legitMode || !config.autoMove || config.puzzleMode) {
             cancelPendingMove();
           }
@@ -231,6 +245,14 @@ export default defineContentScript({
           if (!snap || snap.gameOver || snap.boardMode !== 'playing') return;
           if (detail.fen !== undefined && detail.fen !== snap.fen) return;
           if (snap.playingAs && snap.turn === snap.playingAs) return;
+          if (detail.reason === 'bullet_shared_reply') {
+            const { clocks } = snap;
+            if (!clocks) return;
+            const [myClock, opponentClock] = snap.turn === 'w'
+              ? [clocks.btime_ms, clocks.wtime_ms]
+              : [clocks.wtime_ms, clocks.btime_ms];
+            if (!(myClock > 0 && myClock < 20_000 && myClock < opponentClock)) return;
+          }
           if (detail.approved && detail.replyMove) {
             const dispatch = dispatchPremove(String(detail.replyMove), snap.fen);
             pendingPremove = dispatch;
@@ -260,6 +282,7 @@ export default defineContentScript({
           if (detail.type === 'PANIC_CLEAR') {
             cancelPendingMove();
             clearPremove();
+            autoQueue.cancel();
             overlay.hide();
           }
           break;

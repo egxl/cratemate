@@ -1,6 +1,7 @@
 //! Automated engine & asset installer + health checker (`cratemate setup` / `cratemate doctor`).
 //! - Downloads official Stockfish release binary matching host OS/CPU (en-croissant pattern).
 //! - Clones and compiles `nmrugg/Drawfish` using local `git`, `g++`, and `mingw32-make`/`make`.
+//! - Installs Maia-3 in a Python virtual environment and caches its model weights.
 //! - Downloads a default Polyglot opening book and 3-4 (optionally 5) piece Syzygy tablebases.
 
 use std::collections::HashSet;
@@ -14,7 +15,10 @@ use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::book::PolyglotBook;
-use crate::config::{cratemate_home, default_config_path, BridgeConfig};
+use crate::config::{
+    BridgeConfig, EngineEntry, cratemate_home, default_config_path, default_maia3_engines,
+    maia3_engine_binary, maia3_venv_dir,
+};
 use crate::syzygy::SyzygyProber;
 use crate::uci::process::probe_engine;
 
@@ -26,11 +30,13 @@ const DEFAULT_BOOK_URLS: &[&str] = &[
 const SYZYGY_WDL_URL: &str = "https://tablebase.lichess.ovh/tables/standard/3-4-5-wdl/";
 const SYZYGY_DTZ_URL: &str = "https://tablebase.lichess.ovh/tables/standard/3-4-5-dtz/";
 const SYZYGY_DOWNLOAD_CONCURRENCY: usize = 6;
+const MAIA3_MODELS: &[&str] = &["maia3-5m", "maia3-23m", "maia3-79m"];
 
 #[derive(Debug, Clone, Default)]
 pub struct SetupOptions {
     pub skip_stockfish: bool,
     pub skip_drawfish: bool,
+    pub skip_maia3: bool,
     pub skip_book: bool,
     pub skip_syzygy: bool,
     pub syzygy_5: bool,
@@ -382,6 +388,16 @@ pub fn patch_config_assets(
     changed
 }
 
+pub fn patch_config_engines(cfg: &mut BridgeConfig, entries: &[EngineEntry]) -> bool {
+    let original_count = cfg.engines.len();
+    for entry in entries {
+        if cfg.find_engine(&entry.id).is_none() {
+            cfg.engines.push(entry.clone());
+        }
+    }
+    cfg.engines.len() != original_count
+}
+
 fn select_stockfish_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
     let want_keywords: &[&str] = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         &[
@@ -641,6 +657,100 @@ fn engine_binary_name(base: &str) -> String {
     format!("{base}{ext}")
 }
 
+fn maia3_venv_executable(venv_dir: &Path, name: &str) -> PathBuf {
+    let bin_dir = if cfg!(windows) { "Scripts" } else { "bin" };
+    venv_dir.join(bin_dir).join(engine_binary_name(name))
+}
+
+fn maia3_launchers() -> impl Iterator<Item = PathBuf> {
+    MAIA3_MODELS
+        .iter()
+        .map(|model| maia3_engine_binary(model.trim_start_matches("maia3-")))
+}
+
+fn run_maia3_step(command: &mut Command, action: &str) -> Result<()> {
+    let status = command.status().with_context(|| action.to_owned())?;
+    if !status.success() {
+        return Err(anyhow!("{action}: {status}"));
+    }
+    Ok(())
+}
+
+pub fn install_maia3(force: bool) -> Result<Vec<PathBuf>> {
+    let venv_dir = maia3_venv_dir();
+    let python = maia3_venv_executable(&venv_dir, "python");
+    let use_uv = tool_exists("uv");
+
+    if !python.is_file() || force {
+        let mut command = if use_uv {
+            let mut uv = Command::new("uv");
+            uv.args(["venv", "--python", "3.12"]);
+            if force {
+                uv.arg("--clear");
+            }
+            uv
+        } else if cfg!(windows) {
+            let mut py = Command::new("py");
+            py.args(["-3", "-m", "venv"]);
+            py
+        } else {
+            let mut python3 = Command::new("python3");
+            python3.args(["-m", "venv"]);
+            python3
+        };
+        if let Some(parent) = venv_dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        run_maia3_step(command.arg(&venv_dir), "create Maia-3 virtual environment")?;
+    }
+
+    let pip_install = || {
+        if use_uv {
+            let mut uv = Command::new("uv");
+            uv.args(["pip", "install", "--python"]).arg(&python);
+            uv
+        } else {
+            let mut pip = Command::new(&python);
+            pip.args(["-m", "pip", "install"]);
+            pip
+        }
+    };
+
+    let cuda_available = Command::new("nvidia-smi")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    let mut torch = pip_install();
+    torch.arg("torch");
+    if !cuda_available {
+        torch.args(["--index-url", "https://download.pytorch.org/whl/cpu"]);
+    }
+    run_maia3_step(&mut torch, "install PyTorch for Maia-3")?;
+
+    let mut maia3 = pip_install();
+    maia3.arg("git+https://github.com/CSSLab/maia3.git");
+    if force {
+        maia3.arg("--upgrade");
+    }
+    run_maia3_step(&mut maia3, "install the Maia-3 package")?;
+
+    let mut cache = Command::new(maia3_venv_executable(&venv_dir, "maia3-cache"));
+    for model in MAIA3_MODELS {
+        cache.args(["--model", *model]);
+    }
+    if force {
+        cache.arg("--force-download");
+    }
+    run_maia3_step(&mut cache, "cache Maia-3 model weights")?;
+
+    let launchers: Vec<_> = maia3_launchers().collect();
+    for launcher in &launchers {
+        if !launcher.is_file() {
+            return Err(anyhow!("Maia-3 launcher missing at {}", launcher.display()));
+        }
+    }
+    Ok(launchers)
+}
+
 fn find_bundled_binary_in(exe_dir: &Path, base: &str) -> Option<PathBuf> {
     let candidate = exe_dir.join(engine_binary_name(base));
     candidate.is_file().then_some(candidate)
@@ -712,6 +822,21 @@ pub async fn run_setup(config_path: &Path, opts: SetupOptions) -> Result<()> {
         }
     }
 
+    if !opts.skip_maia3 {
+        let venv_dir = maia3_venv_dir();
+        if opts.if_missing && !opts.force && maia3_launchers().all(|path| path.is_file()) {
+            println!(
+                "[skip] Maia-3 launchers already installed in {}",
+                venv_dir.display()
+            );
+        } else {
+            match install_maia3(opts.force) {
+                Ok(_) => println!("[ok] Maia-3 installed in {}", venv_dir.display()),
+                Err(err) => println!("[warn] Maia-3 install failed: {err:#}"),
+            }
+        }
+    }
+
     let default_book = default_book_path();
     if !opts.skip_book {
         let valid_existing = opts.if_missing
@@ -768,12 +893,12 @@ pub async fn run_setup(config_path: &Path, opts: SetupOptions) -> Result<()> {
         println!("[ok] Wrote default config to {}", config_path.display());
     } else {
         let mut cfg = BridgeConfig::load(config_path)?;
-        if patch_config_assets(&mut cfg, available_book, available_syzygy) {
+        let assets_changed = patch_config_assets(&mut cfg, available_book, available_syzygy);
+        let engines_changed = (!opts.skip_maia3 || maia3_launchers().any(|path| path.is_file()))
+            && patch_config_engines(&mut cfg, &default_maia3_engines());
+        if assets_changed || engines_changed {
             cfg.save(config_path)?;
-            println!(
-                "[ok] Updated {} with book/Syzygy paths",
-                config_path.display()
-            );
+            println!("[ok] Updated config at {}", config_path.display());
         } else {
             println!(
                 "[skip] Config already exists at {} (pass --force to overwrite)",
@@ -799,6 +924,21 @@ pub async fn run_doctor(config_path: &Path) -> Result<()> {
     match find_make_binary() {
         Some(m) => println!("[ok]   make tool found: {m}"),
         None => println!("[miss] mingw32-make / make not found on PATH"),
+    }
+
+    if tool_exists("uv") {
+        println!("[ok]   uv found on PATH (optional for Maia-3 setup)");
+    } else {
+        println!("[info] uv not found on PATH (optional for Maia-3 setup)");
+    }
+    let venv_dir = maia3_venv_dir();
+    if maia3_venv_executable(&venv_dir, "python").is_file() {
+        println!("[ok]   Maia-3 virtual environment: {}", venv_dir.display());
+    } else {
+        println!(
+            "[miss] Maia-3 virtual environment Python missing at {}",
+            venv_dir.display()
+        );
     }
 
     let actual_cfg_path = if config_path.exists() {
@@ -959,6 +1099,40 @@ mod tests {
             five_piece,
             vec!["KPvK.rtbw", "KBNvK.rtbw", "KQvKR.rtbw", "KQPvKR.rtbw"]
         );
+    }
+
+    #[test]
+    fn patches_config_engines_without_clobbering_existing_entries() {
+        let mut cfg = BridgeConfig::default();
+        cfg.engines.truncate(3);
+        let existing_maia3 = &mut cfg.engines[2];
+        existing_maia3.path = PathBuf::from("custom-maia3");
+        existing_maia3
+            .uci_options
+            .insert("Elo".into(), "1500".into());
+        cfg.engines.push(EngineEntry {
+            id: "custom".into(),
+            name: "Custom Engine".into(),
+            path: PathBuf::from("custom-engine"),
+            threads: 4,
+            hash_mb: 512,
+            uci_options: Default::default(),
+        });
+        let existing: Vec<_> = cfg
+            .engines
+            .iter()
+            .map(|engine| toml::to_string(engine).unwrap())
+            .collect();
+        let maia3_entries = default_maia3_engines();
+
+        assert!(patch_config_engines(&mut cfg, &maia3_entries));
+        assert_eq!(cfg.engines.len(), 6);
+        for (entry, original) in cfg.engines.iter().zip(existing) {
+            assert_eq!(toml::to_string(entry).unwrap(), original);
+        }
+        assert_eq!(cfg.engines[4].id, "maia3-23m");
+        assert_eq!(cfg.engines[5].id, "maia3-79m");
+        assert!(!patch_config_engines(&mut cfg, &maia3_entries));
     }
 
     #[test]

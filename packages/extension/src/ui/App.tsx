@@ -1,3 +1,4 @@
+import { EngineResources } from './EngineResources';
 import { useState } from 'preact/hooks';
 import {
   TIME_CONTROL_PROFILES,
@@ -11,6 +12,7 @@ import {
   type UiMode,
 } from '@cratemate/shared';
 import type { EngineBackend, SharedState, UiCommand } from './messages';
+import { EvalBar } from './EvalBar';
 
 type TabId = 'engines' | 'play' | 'visuals' | 'puzzles' | 'arena';
 
@@ -18,13 +20,23 @@ interface Props {
   state: SharedState;
   variant: 'hud' | 'sidepanel';
   onCommand: (cmd: UiCommand) => void;
+  onHudDragStart?: (event: PointerEvent) => void;
+  onResetHudPosition?: () => void;
 }
 
 const DRAWFISH_LABEL = 'Drawfish (Stalemate=Win)';
+const isMaia3 = (id: string) => id.startsWith('maia3-');
+const FALLBACK_ENGINES = [
+  { id: 'stockfish', name: 'Stockfish', exists: true },
+  { id: 'drawfish', name: 'Drawfish', exists: true },
+  { id: 'maia3-5m', name: 'Maia-3 (5M)', exists: true },
+  { id: 'maia3-23m', name: 'Maia-3 (23M)', exists: true },
+  { id: 'maia3-79m', name: 'Maia-3 (79M)', exists: true },
+];
 
 const STRATEGY_OPTIONS: Array<{ value: StrategyKind; label: string }> = [
   { value: 'best', label: 'Best (Full Strength)' },
-  { value: 'elo_capped', label: 'Elo-Capped (UCI_Elo)' },
+  { value: 'elo_capped', label: 'Elo-Capped (UCI_Elo / Maia-3)' },
   { value: 'worstfish', label: 'WorstFish (MultiPV Worst)' },
   { value: 'equalizer', label: 'Equalizer (~0.00)' },
   { value: 'humanized_top_n', label: 'Humanized Top-N' },
@@ -43,6 +55,8 @@ export function formatPremoveStatus(state: SharedState): string {
     case 'aggressive_gap_met':
     case 'aggressive_always':
       return 'approved — ponder gap met';
+    case 'bullet_shared_reply':
+      return 'approved — same reply in both predicted lines';
     case 'ambiguous_premove_branch':
       return 'denied — multiple opponent replies keep move legal';
     case 'aggressive_gap_too_small':
@@ -84,7 +98,7 @@ export function CratemateBrand({ backend }: { backend: EngineBackend }) {
   );
 }
 
-export function App({ state, variant, onCommand }: Props) {
+export function App({ state, variant, onCommand, onHudDragStart, onResetHudPosition }: Props) {
   const [tab, setTab] = useState<TabId>('engines');
   const cfg = state.config;
   const update = (patch: Partial<CratemateConfig>) => onCommand({ type: 'UPDATE_CONFIG', patch });
@@ -120,7 +134,7 @@ export function App({ state, variant, onCommand }: Props) {
 
   return (
     <div class={`cm-panel ${variant}`}>
-      <div class="cm-header">
+      <div class={`cm-header ${variant === 'hud' ? 'cm-hud-drag-handle' : ''}`} onPointerDown={variant === 'hud' ? onHudDragStart : undefined}>
         <CratemateBrand backend={state.backend} />
         <div style={{ display: 'flex', gap: '4px' }}>
           <button
@@ -131,6 +145,8 @@ export function App({ state, variant, onCommand }: Props) {
             {cfg.legitMode ? 'Legit' : 'Panic'}
           </button>
           {variant === 'hud' && (
+            <>
+              <button class="cm-icon-btn" onClick={onResetHudPosition} title="Reset HUD position">↺</button>
             <button
               class="cm-icon-btn"
               onClick={() => update({ hudCollapsed: true })}
@@ -138,9 +154,16 @@ export function App({ state, variant, onCommand }: Props) {
             >
               –
             </button>
+            </>
           )}
         </div>
       </div>
+
+      {variant === 'sidepanel' && cfg.evalBarEnabled && (
+        <div class="cm-sidepanel-eval-sticky">
+          <EvalBar score={state.primaryScore} turn={state.turn} orientation="horizontal" />
+        </div>
+      )}
 
       {state.connectedTabs.length > 1 && (
         <div
@@ -214,13 +237,7 @@ export function App({ state, variant, onCommand }: Props) {
                   value={cfg.primaryEngineId}
                   onChange={(e) => update({ primaryEngineId: (e.target as HTMLSelectElement).value })}
                 >
-                  {(state.engines.length > 0
-                    ? state.engines
-                    : [
-                        { id: 'stockfish', name: 'Stockfish', path: '', exists: true, threads: 0, hash_mb: 0 },
-                        { id: 'drawfish', name: 'Drawfish', path: '', exists: true, threads: 0, hash_mb: 0 },
-                      ]
-                  ).map((eng) => (
+                  {(state.engines.length > 0 ? state.engines : FALLBACK_ENGINES                  ).map((eng) => (
                     <option key={eng.id} value={eng.id}>
                       {eng.id === 'drawfish' ? DRAWFISH_LABEL : eng.name}
                       {eng.exists ? '' : ' (missing)'}
@@ -262,12 +279,12 @@ export function App({ state, variant, onCommand }: Props) {
 
               {cfg.strategy === 'elo_capped' && (
                 <div class="cm-row">
-                  <label>Target Elo</label>
+                  <label>{isMaia3(cfg.primaryEngineId) ? 'Target Elo (Maia-3)' : 'Target Elo'}</label>
                   <input
                     class="cm-input"
                     type="number"
-                    min={1320}
-                    max={3190}
+                    min={isMaia3(cfg.primaryEngineId) ? 600 : 1320}
+                    max={isMaia3(cfg.primaryEngineId) ? 2600 : 3190}
                     step={50}
                     value={cfg.eloCap}
                     onChange={(e) => update({ eloCap: Number((e.target as HTMLInputElement).value) })}
@@ -374,6 +391,8 @@ export function App({ state, variant, onCommand }: Props) {
                 />
               </div>
             </div>
+
+            <EngineResources state={state} update={update} />
 
             <div class="cm-group">
               <div class="cm-group-title">
@@ -558,6 +577,12 @@ export function App({ state, variant, onCommand }: Props) {
                   />
                 </div>
               )}
+              {cfg.premoveMode === 'low_time' && cfg.primaryEngineId === 'drawfish' && cfg.strategy === 'best' && (
+                <div class="cm-hint">
+                  In bullet, can queue a reply earlier if both predicted lines share it, you have under 20 seconds,
+                  and you trail on the clock.
+                </div>
+              )}
               {(cfg.premoveMode !== 'off' || (cfg.ponderPreview && state.ponderReply)) && (
                 <div style={{ fontSize: '11px', color: premoveStatusColor }}>
                   {state.ponderReply ? (
@@ -589,11 +614,24 @@ export function App({ state, variant, onCommand }: Props) {
                 />
               </div>
               <div class="cm-row">
-                <label>Auto Queue Next Game</label>
+                <label>Auto Next Game</label>
                 <input
                   type="checkbox"
                   checked={cfg.autoQueue}
                   onChange={(e) => update({ autoQueue: (e.target as HTMLInputElement).checked })}
+                />
+              </div>
+              <div class="cm-row">
+                <label for="cm-auto-queue-delay">Queue delay (seconds)</label>
+                <input
+                  id="cm-auto-queue-delay"
+                  class="cm-input"
+                  type="number"
+                  min={0}
+                  max={60}
+                  step={1}
+                  value={cfg.autoQueueDelaySeconds}
+                  onChange={(e) => update({ autoQueueDelaySeconds: Math.max(0, Math.min(60, Number((e.target as HTMLInputElement).value) || 0)) })}
                 />
               </div>
             </div>
@@ -632,17 +670,13 @@ export function App({ state, variant, onCommand }: Props) {
             <div class="cm-group">
               <div class="cm-group-title">Board Overlays</div>
               <div class="cm-row">
-                <label>Docked Eval Bar</label>
+                <label>Evaluation Bar</label>
                 <input
                   type="checkbox"
                   checked={cfg.evalBarEnabled}
-                  disabled={cfg.uiMode === 'sidepanel'}
                   onChange={(e) => update({ evalBarEnabled: (e.target as HTMLInputElement).checked })}
                 />
               </div>
-              {cfg.uiMode === 'sidepanel' && (
-                <div class="cm-hint">Eval bar displays in Floating HUD mode only.</div>
-              )}
               <div class="cm-row">
                 <label>Multi-PV Arrows</label>
                 <input
@@ -836,18 +870,12 @@ export function App({ state, variant, onCommand }: Props) {
                   value={cfg.arenaEngineId}
                   onChange={(e) => update({ arenaEngineId: (e.target as HTMLSelectElement).value })}
                 >
-                  <option value="stockfish">Stockfish</option>
-                  <option value="drawfish">
-                    {DRAWFISH_LABEL}
-                    {state.engines.find((eng) => eng.id === 'drawfish')?.exists === false ? ' (missing)' : ''}
-                  </option>
-                  {state.engines
-                    .filter((e) => e.id !== 'stockfish' && e.id !== 'drawfish')
-                    .map((eng) => (
-                      <option key={eng.id} value={eng.id}>
-                        {eng.name}
-                      </option>
-                    ))}
+                  {(state.engines.length > 0 ? state.engines : FALLBACK_ENGINES).map((eng) => (
+                    <option key={eng.id} value={eng.id}>
+                      {eng.id === 'drawfish' ? DRAWFISH_LABEL : eng.name}
+                      {eng.exists ? '' : ' (missing)'}
+                    </option>
+                  ))}
                 </select>
               </div>
               <div class="cm-row">

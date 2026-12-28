@@ -7,9 +7,6 @@ import * as pointerDriver from '../chesscom/pointer-driver';
 
 const modalSelector = '[data-cy="game-over-modal-new-game-button"]';
 const modalPrimarySelector = '[class*="game-over"] button[class*="cc-button-primary"]';
-const tabSelector = '[data-tab="newGame"]';
-const startSelector =
-  '.new-game-primary button[class*="cc-button-primary"], .create-game-component button[class*="cc-button-primary"]';
 
 function mockControl(
   textContent: string,
@@ -31,104 +28,103 @@ function mockDocument(controls: Record<string, ReturnType<typeof mockControl>[]>
   } as unknown as Document;
 }
 
+function mockStatusDocument(targets: ReturnType<typeof mockControl>[]) {
+  let attached: any = null;
+  const makeElement = () => ({ dataset: {}, className: '', textContent: '', addEventListener: vi.fn(), append: vi.fn(), attachShadow: () => ({ append: vi.fn() }), remove: () => { attached = null; } });
+  return {
+    get attached() { return attached; },
+    body: { append: (el: any) => { attached = el; } },
+    createElement: makeElement,
+    querySelector: () => attached,
+    querySelectorAll: (selector: string) => selector === modalSelector ? targets : [],
+  } as unknown as Document & { attached: HTMLElement | null };
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
 describe('findAutoQueueTarget', () => {
-  it('prefers a visible, enabled game-over modal button', () => {
-    const modal = mockControl('New Game');
-    const tab = mockControl('New Game', { classNames: 'tabs-tab' });
+  it('selects only a visible New time-control button in the game-over modal', () => {
+    const modal = mockControl('New 10 min');
     const doc = mockDocument({
-      [modalSelector]: [mockControl('New Game', { rendered: false }), modal],
-      [tabSelector]: [tab],
+      [modalSelector]: [mockControl('New 5 min', { rendered: false }), modal],
     });
-
     expect(findAutoQueueTarget(doc)).toBe(modal);
   });
 
-  it('uses the labeled primary modal button before the sidebar tab', () => {
-    const playAgain = mockControl('Play Again');
+  it('ignores generic play buttons and disabled time-control buttons', () => {
     const doc = mockDocument({
-      [modalSelector]: [mockControl('New Game', { disabled: true })],
-      [modalPrimarySelector]: [mockControl('Analyze'), playAgain],
-      [tabSelector]: [mockControl('New Game', { classNames: 'tabs-tab' })],
+      [modalSelector]: [mockControl('New 10 min', { disabled: true }), mockControl('Play Again')],
+      [modalPrimarySelector]: [mockControl('Start Game')],
     });
-
-    expect(findAutoQueueTarget(doc)).toBe(playAgain);
+    expect(findAutoQueueTarget(doc)).toBeNull();
   });
 
-  it('opens the New Game tab before choosing the hashed Start Game button', () => {
-    const start = mockControl('Start Game', { classNames: 'cc-button-primary_8e553c1' });
-    const inactiveTab = mockControl('New Game', { classNames: 'tabs-tab' });
-    const doc = mockDocument({ [tabSelector]: [inactiveTab], [startSelector]: [start] });
-
-    expect(findAutoQueueTarget(doc)).toBe(inactiveTab);
-
-    const activeTab = mockControl('New Game', { classNames: 'tabs-tab tabs-active' });
-    const docWithActiveTab = mockDocument({
-      [tabSelector]: [activeTab],
-      [startSelector]: [
-        mockControl('Settings'),
-        mockControl('Start Game', { disabled: true }),
-        mockControl('Play', { visibility: 'hidden' }),
-        start,
-      ],
-    });
-
-    expect(findAutoQueueTarget(docWithActiveTab)).toBe(start);
+  it('accepts a game-over time control with an increment', () => {
+    const increment = mockControl('New 3 | 2');
+    expect(findAutoQueueTarget(mockDocument({ [modalSelector]: [increment] }))).toBe(increment);
   });
 });
 
-describe('AutoQueue route and state guards', () => {
-  it.each(['/play/computer', '/puzzles/rated', '/analysis', '/liveboard'])(
-    'does not start a game on %s',
-    (pathname) => {
-      const start = mockControl('Start Game');
-      vi.stubGlobal('window', { location: { pathname } });
-      vi.stubGlobal('document', mockDocument({ [startSelector]: [start] }));
-
-      new AutoQueue().tryRequeue(true, true);
-
-      expect(start.click).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each(['/game/live/123', '/game/123', '/play/online', '/live'])(
-    'starts a new game only when enabled and the previous game is over on %s',
-    (pathname) => {
-      const start = mockControl('Start Game');
-      vi.stubGlobal('window', { location: { pathname } });
-      vi.stubGlobal('document', mockDocument({ [startSelector]: [start] }));
-      const queue = new AutoQueue();
-
-      queue.tryRequeue(false, true);
-      queue.tryRequeue(true, false);
-      expect(start.click).not.toHaveBeenCalled();
-
-      queue.tryRequeue(true, true);
-      expect(start.click).toHaveBeenCalledTimes(1);
-    },
-  );
-
-  it('clears the retry limit when the game is no longer over', () => {
+describe('AutoQueue scheduling', () => {
+  it('shows a cancellable countdown and clicks the modal button once after the configured delay', () => {
     vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
-    const start = mockControl('Start Game');
-    vi.stubGlobal('window', { location: { pathname: '/play/online' } });
-    vi.stubGlobal('document', mockDocument({ [startSelector]: [start] }));
+    const target = mockControl('New 10 min');
+    vi.stubGlobal('window', { location: { pathname: '/game/live/123' }, setTimeout, clearTimeout, setInterval, clearInterval });
+    const doc = mockStatusDocument([target]);
+    vi.stubGlobal('document', doc);
     const queue = new AutoQueue();
+    queue.update(true, false, 'playing', 3, false, false);
+    queue.update(true, true, 'playing', 3, false, false);
+    expect(doc.attached).not.toBeNull();
+    vi.advanceTimersByTime(3000);
+    expect(target.click).toHaveBeenCalledTimes(1);
+    queue.update(true, true, 'playing', 3, false, false);
+    expect(target.click).toHaveBeenCalledTimes(1);
+  });
 
-    for (let attempt = 0; attempt < 11; attempt += 1) {
-      queue.tryRequeue(true, true);
-      vi.advanceTimersByTime(1200);
-    }
-    expect(start.click).toHaveBeenCalledTimes(10);
+  it('stops on navigation and does not click when the button appears after the deadline', () => {
+    vi.useFakeTimers();
+    const location = { pathname: '/game/live/123' };
+    vi.stubGlobal('window', { location, setTimeout, clearTimeout, setInterval, clearInterval });
+    const target = mockControl('New 5 min');
+    const targets = [target];
+    const doc = mockStatusDocument(targets);
+    vi.stubGlobal('document', doc);
+    const queue = new AutoQueue();
+    queue.update(true, false, 'playing', 3, false, false);
+    queue.update(true, true, 'playing', 3, false, false);
+    location.pathname = '/game/live/456';
+    vi.advanceTimersByTime(3000);
+    expect(doc.attached).toBeNull();
+    targets.pop();
+    queue.update(true, false, 'playing', 3, false, false);
+    queue.update(true, true, 'playing', 3, false, false);
+    vi.advanceTimersByTime(3000);
+    expect(doc.attached).not.toBeNull();
+    targets.push(target);
+    queue.update(true, true, 'playing', 3, false, false);
+    vi.advanceTimersByTime(4000);
+    expect(target.click).not.toHaveBeenCalled();
+  });
 
-    queue.tryRequeue(true, false);
-    queue.tryRequeue(true, true);
-    expect(start.click).toHaveBeenCalledTimes(11);
+  it('does not queue observation, puzzle, legit mode, or panic-cancelled games', () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('window', { location: { pathname: '/game/123' }, setTimeout, clearTimeout, setInterval, clearInterval });
+    const doc = mockStatusDocument([]);
+    vi.stubGlobal('document', doc);
+    const queue = new AutoQueue();
+    queue.update(true, false, 'playing', 3, false, false);
+    queue.update(true, true, 'observing', 3, false, false);
+    queue.update(true, false, 'playing', 3, false, false);
+    queue.update(true, true, 'playing', 3, true, false);
+    queue.update(true, false, 'playing', 3, false, false);
+    queue.update(true, true, 'playing', 3, false, false);
+    queue.cancel();
+    vi.advanceTimersByTime(4000);
+    expect(doc.attached).toBeNull();
   });
 });
 

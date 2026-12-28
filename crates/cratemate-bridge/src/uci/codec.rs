@@ -29,6 +29,31 @@ pub enum UciEvent {
     Other,
 }
 
+fn strip_wdl(line: &str) -> Option<String> {
+    if !line.contains("wdl") {
+        return None;
+    }
+
+    let mut fields: Vec<_> = line.split_whitespace().collect();
+    if fields.first() != Some(&"info") {
+        return None;
+    }
+    let wdl = fields
+        .iter()
+        .take_while(|&&field| field != "string")
+        .position(|&field| field == "wdl")?;
+    let end = wdl + 4;
+    if !fields
+        .get(wdl + 1..end)?
+        .iter()
+        .all(|value| value.parse::<u32>().is_ok())
+    {
+        return None;
+    }
+    fields.drain(wdl..end);
+    Some(fields.join(" "))
+}
+
 /// Thin adapter over `vampirc-uci` converting raw stdout lines into typed events.
 pub fn parse_line(line: &str) -> UciEvent {
     let trimmed = line.trim();
@@ -36,7 +61,9 @@ pub fn parse_line(line: &str) -> UciEvent {
         return UciEvent::Other;
     }
 
-    match parse_one(trimmed) {
+    // vampirc-uci drops fields after the WDL extension.
+    let without_wdl = strip_wdl(trimmed);
+    match parse_one(without_wdl.as_deref().unwrap_or(trimmed)) {
         UciMessage::UciOk => UciEvent::UciOk,
         UciMessage::ReadyOk => UciEvent::ReadyOk,
         UciMessage::Id {
@@ -131,6 +158,24 @@ mod tests {
                 assert_eq!(info.pv, vec!["e2e4", "e7e5", "g1f3"]);
             }
             other => panic!("expected Info, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_maia3_info_line_with_wdl() {
+        for (multipv, cp, expected_move) in [(1, 20, "e2e4"), (2, -20, "d2d4")] {
+            let line = format!(
+                "info depth 1 multipv {multipv} score cp {cp} wdl 400 200 400 pv {expected_move}"
+            );
+            match parse_line(&line) {
+                UciEvent::Info(info) => {
+                    assert_eq!(info.depth, Some(1));
+                    assert_eq!(info.multipv, multipv);
+                    assert_eq!(info.score, Some(Score::Cp(cp)));
+                    assert_eq!(info.pv, vec![expected_move]);
+                }
+                other => panic!("expected Info, got {other:?}"),
+            }
         }
     }
 

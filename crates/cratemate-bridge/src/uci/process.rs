@@ -1,15 +1,165 @@
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use crate::uci::codec::{parse_line, ParsedInfo, UciEvent};
+use crate::uci::codec::{ParsedInfo, UciEvent, parse_line};
+
+fn parse_spin_bounds(line: &str) -> Option<(i64, i64)> {
+    let words: Vec<_> = line.split_whitespace().collect();
+    if !words.iter().any(|word| word.eq_ignore_ascii_case("spin")) {
+        return None;
+    }
+    let find_value = |key: &str| {
+        words
+            .iter()
+            .position(|word| word.eq_ignore_ascii_case(key))?
+            .checked_add(1)
+            .and_then(|index| words.get(index))?
+            .parse::<i64>()
+            .ok()
+    };
+    Some((find_value("min")?, find_value("max")?))
+}
+
+fn elo_option_commands(
+    available_options: &[String],
+    spin_bounds: &HashMap<String, (i64, i64)>,
+    mut current_limit_strength: Option<bool>,
+    mut current_elo: Option<u16>,
+    target: Option<u16>,
+) -> (Vec<(&'static str, String)>, Option<bool>, Option<u16>) {
+    let has_option = |name| {
+        available_options
+            .iter()
+            .any(|option| option.eq_ignore_ascii_case(name))
+    };
+    let has_limit_strength = has_option("UCI_LimitStrength");
+    let has_uci_elo = has_option("UCI_Elo");
+    let mut commands = Vec::new();
+
+    if has_limit_strength || has_uci_elo {
+        let limit_strength = target.is_some();
+        if has_limit_strength && current_limit_strength != Some(limit_strength) {
+            commands.push(("UCI_LimitStrength", limit_strength.to_string()));
+            current_limit_strength = Some(limit_strength);
+        }
+        if let Some(elo) = target
+            && has_uci_elo
+            && current_elo != Some(elo)
+        {
+            commands.push(("UCI_Elo", elo.to_string()));
+            current_elo = Some(elo);
+        }
+    } else if let Some(mut elo) = target
+        && has_option("Elo")
+    {
+        if let Some(&(min, max)) = spin_bounds.get("elo")
+            && min <= max
+        {
+            elo = i64::from(elo).clamp(min, max).clamp(0, i64::from(u16::MAX)) as u16;
+        }
+        if current_elo != Some(elo) {
+            commands.push(("Elo", elo.to_string()));
+            current_elo = Some(elo);
+        }
+    }
+
+    (commands, current_limit_strength, current_elo)
+}
+
+#[cfg(test)]
+mod resource_option_tests {
+    use super::parse_spin_bounds;
+
+    #[test]
+    fn reads_uci_spin_range_without_reordering_bounds() {
+        assert_eq!(parse_spin_bounds("option name Threads type spin default 1 min 1 max 32"), Some((1, 32)));
+        assert_eq!(parse_spin_bounds("option name Hash type spin default 16 min 16 max 8192"), Some((16, 8192)));
+        assert_eq!(parse_spin_bounds("option name Ponder type check default false"), None);
+    }
+}
+
+#[cfg(test)]
+mod elo_option_tests {
+    use super::{HashMap, elo_option_commands};
+
+    #[test]
+    fn stockfish_options_enable_disable_and_skip_unchanged_values() {
+        let options = ["UCI_LimitStrength".into(), "UCI_Elo".into(), "Elo".into()];
+        let bounds = HashMap::new();
+        assert_eq!(
+            elo_option_commands(&options, &bounds, None, None, Some(1500)),
+            (
+                vec![
+                    ("UCI_LimitStrength", "true".into()),
+                    ("UCI_Elo", "1500".into()),
+                ],
+                Some(true),
+                Some(1500),
+            )
+        );
+        assert_eq!(
+            elo_option_commands(&options, &bounds, Some(true), Some(1500), Some(1500)),
+            (vec![], Some(true), Some(1500))
+        );
+        assert_eq!(
+            elo_option_commands(&options, &bounds, Some(true), Some(1500), None),
+            (
+                vec![("UCI_LimitStrength", "false".into())],
+                Some(false),
+                Some(1500),
+            )
+        );
+        assert_eq!(
+            elo_option_commands(&options, &bounds, Some(false), Some(1500), None),
+            (vec![], Some(false), Some(1500))
+        );
+    }
+
+    #[test]
+    fn maia3_elo_clamps_and_leaves_the_setting_alone_without_a_target() {
+        let options = ["Elo".into(), "SelfElo".into(), "OppoElo".into()];
+        let bounds = HashMap::from([("elo".into(), (0, 5000))]);
+        assert_eq!(
+            elo_option_commands(&options, &bounds, None, None, Some(1500)),
+            (vec![("Elo", "1500".into())], None, Some(1500))
+        );
+        assert_eq!(
+            elo_option_commands(&options, &bounds, None, Some(1500), Some(6000)),
+            (vec![("Elo", "5000".into())], None, Some(5000))
+        );
+        assert_eq!(
+            elo_option_commands(&options, &bounds, None, Some(5000), Some(6000)),
+            (vec![], None, Some(5000))
+        );
+        assert_eq!(
+            elo_option_commands(&options, &bounds, None, Some(5000), None),
+            (vec![], None, Some(5000))
+        );
+    }
+
+    #[test]
+    fn engine_without_elo_options_emits_no_commands() {
+        let options = ["MultiPV".into()];
+        let bounds = HashMap::new();
+        assert_eq!(
+            elo_option_commands(&options, &bounds, None, None, Some(1500)),
+            (vec![], None, None)
+        );
+        assert_eq!(
+            elo_option_commands(&options, &bounds, None, None, None),
+            (vec![], None, None)
+        );
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SearchOutcome {
@@ -26,6 +176,7 @@ pub struct UciProcess {
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     available_options: Vec<String>,
+    spin_bounds: HashMap<String, (i64, i64)>,
     current_multipv: u16,
     current_limit_strength: Option<bool>,
     current_elo: Option<u16>,
@@ -86,6 +237,7 @@ impl UciProcess {
             stdin,
             lines: BufReader::new(stdout).lines(),
             available_options: Vec::new(),
+            spin_bounds: HashMap::new(),
             current_multipv: 1,
             current_limit_strength: None,
             current_elo: None,
@@ -99,7 +251,7 @@ impl UciProcess {
 
     async fn handshake(&mut self) -> Result<()> {
         self.send_line("uci").await?;
-        let deadline = tokio::time::sleep(Duration::from_secs(6));
+        let deadline = tokio::time::sleep(Duration::from_secs(30));
         tokio::pin!(deadline);
 
         loop {
@@ -113,7 +265,12 @@ impl UciProcess {
                     };
                     match parse_line(&line) {
                         UciEvent::IdName(name) => self.engine_name = name,
-                        UciEvent::OptionName(name) => self.available_options.push(name),
+                        UciEvent::OptionName(name) => {
+                            self.available_options.push(name.clone());
+                            if let Some((min, max)) = parse_spin_bounds(&line) {
+                                self.spin_bounds.insert(name.to_ascii_lowercase(), (min, max));
+                            }
+                        }
                         UciEvent::UciOk => return Ok(()),
                         _ => {}
                     }
@@ -129,13 +286,20 @@ impl UciProcess {
         syzygy_paths: &[PathBuf],
         extra_options: &BTreeMap<String, String>,
     ) -> Result<()> {
+        for (name, value) in [("threads", threads as i64), ("hash", hash_mb as i64)] {
+            if let Some((min, max)) = self.spin_bounds.get(name) {
+                if value < *min || value > *max {
+                    return Err(anyhow!(
+                        "requested {name} value {value} is outside engine UCI bounds {min}..={max}"
+                    ));
+                }
+            }
+        }
         if self.has_option("Threads") {
-            self.set_option("Threads", &threads.max(1).to_string())
-                .await?;
+            self.set_option("Threads", &threads.to_string()).await?;
         }
         if self.has_option("Hash") {
-            self.set_option("Hash", &hash_mb.max(16).to_string())
-                .await?;
+            self.set_option("Hash", &hash_mb.to_string()).await?;
         }
         if !syzygy_paths.is_empty() && self.has_option("SyzygyPath") {
             let sep = if cfg!(windows) { ";" } else { ":" };
@@ -165,7 +329,9 @@ impl UciProcess {
 
     pub async fn set_multipv(&mut self, multipv: u16) -> Result<()> {
         let target = multipv.max(1);
-        if self.current_multipv != target && (self.has_option("MultiPV") || self.available_options.is_empty()) {
+        if self.current_multipv != target
+            && (self.has_option("MultiPV") || self.available_options.is_empty())
+        {
             self.set_option("MultiPV", &target.to_string()).await?;
             self.current_multipv = target;
         }
@@ -173,22 +339,19 @@ impl UciProcess {
     }
 
     pub async fn set_elo(&mut self, elo: Option<u16>) -> Result<()> {
-        match elo {
-            Some(target_elo) => {
-                if self.has_option("UCI_LimitStrength") && self.current_limit_strength != Some(true) {
-                    self.set_option("UCI_LimitStrength", "true").await?;
-                    self.current_limit_strength = Some(true);
-                }
-                if self.has_option("UCI_Elo") && self.current_elo != Some(target_elo) {
-                    self.set_option("UCI_Elo", &target_elo.to_string()).await?;
-                    self.current_elo = Some(target_elo);
-                }
-            }
-            None => {
-                if self.has_option("UCI_LimitStrength") && self.current_limit_strength != Some(false) {
-                    self.set_option("UCI_LimitStrength", "false").await?;
-                    self.current_limit_strength = Some(false);
-                }
+        let (commands, limit_strength, current_elo) = elo_option_commands(
+            &self.available_options,
+            &self.spin_bounds,
+            self.current_limit_strength,
+            self.current_elo,
+            elo,
+        );
+        for (name, value) in commands {
+            self.set_option(name, &value).await?;
+            if name == "UCI_LimitStrength" {
+                self.current_limit_strength = limit_strength;
+            } else {
+                self.current_elo = current_elo;
             }
         }
         Ok(())
@@ -196,7 +359,7 @@ impl UciProcess {
 
     pub async fn is_ready(&mut self) -> Result<()> {
         self.send_line("isready").await?;
-        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        let deadline = tokio::time::sleep(Duration::from_secs(120));
         tokio::pin!(deadline);
 
         loop {
@@ -282,7 +445,10 @@ impl UciProcess {
         }
     }
 
-    async fn drain_bestmove(&mut self, timeout: Duration) -> Result<Option<(String, Option<String>)>> {
+    async fn drain_bestmove(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<(String, Option<String>)>> {
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
         loop {

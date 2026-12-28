@@ -25,12 +25,15 @@ enum Commands {
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Download Stockfish, compile nmrugg/Drawfish, fetch book & Syzygy tables, and update engines.toml
+    /// Install Stockfish, Drawfish, and Maia-3, fetch book & Syzygy tables, and update engines.toml
     Setup {
         #[arg(long)]
         skip_stockfish: bool,
         #[arg(long)]
         skip_drawfish: bool,
+        /// Skip installing Maia-3 and downloading its model weights
+        #[arg(long)]
+        skip_maia3: bool,
         /// Skip downloading the default Polyglot opening book
         #[arg(long)]
         skip_book: bool,
@@ -85,6 +88,7 @@ async fn main() -> Result<()> {
         Commands::Setup {
             skip_stockfish,
             skip_drawfish,
+            skip_maia3,
             skip_book,
             skip_syzygy,
             syzygy_5,
@@ -96,6 +100,7 @@ async fn main() -> Result<()> {
                 setup::SetupOptions {
                     skip_stockfish,
                     skip_drawfish,
+                    skip_maia3,
                     skip_book,
                     skip_syzygy,
                     syzygy_5,

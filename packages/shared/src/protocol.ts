@@ -54,7 +54,7 @@ export type PremoveMode =
   | { mode: 'off' }
   | { mode: 'safe' }
   | { mode: 'aggressive'; min_gap_cp?: number }
-  | { mode: 'low_time'; threshold_ms?: number; min_gap_cp?: number };
+  | { mode: 'low_time'; threshold_ms?: number; min_gap_cp?: number; bullet_defense?: boolean };
 
 export interface LastMoveInfo {
   prev_fen: string;
@@ -65,6 +65,9 @@ export type ClientMessage =
   | { type: 'hello'; auth_token?: string; client_version: string }
   | {
       type: 'analyze';
+      threads?: number;
+      hash_mb?: number;
+      max_movetime_ms?: number;
       request_id: number;
       tab_id: number;
       fen: string;
@@ -81,6 +84,9 @@ export type ClientMessage =
     }
   | {
       type: 'ponder';
+      threads?: number;
+      hash_mb?: number;
+      max_movetime_ms?: number;
       request_id: number;
       tab_id: number;
       fen: string;
@@ -97,6 +103,8 @@ export interface EngineSummary {
   exists: boolean;
   threads: number;
   hash_mb: number;
+  max_threads?: number;
+  max_hash_mb?: number;
 }
 
 export interface BookCandidate {
