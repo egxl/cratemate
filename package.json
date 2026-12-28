@@ -1,0 +1,16 @@
+{
+  "name": "cratemate",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@12.26.0",
+  "scripts": {
+    "dev:bridge": "cargo run --bin cratemate -- serve",
+    "dev:ext": "pnpm --filter @cratemate/extension dev",
+    "build": "pnpm --filter @cratemate/shared build && pnpm --filter @cratemate/extension build",
+    "build:firefox": "pnpm --filter @cratemate/shared build && pnpm --filter @cratemate/extension build:firefox",
+    "typecheck": "pnpm -r typecheck",
+    "test:rust": "cargo test --workspace",
+    "test:ts": "pnpm -r test",
+    "test": "pnpm test:rust && pnpm test:ts"
+  }
+}

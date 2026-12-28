@@ -1,0 +1,399 @@
+//! Automated engine installer & health checker (`cratemate setup` / `cratemate doctor`).
+//! - Downloads official Stockfish release binary matching host OS/CPU (en-croissant pattern).
+//! - Clones and compiles `nmrugg/Drawfish` using local `git`, `g++`, and `mingw32-make`/`make`.
+
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{anyhow, Context, Result};
+use serde::Deserialize;
+use tracing::info;
+
+use crate::config::{cratemate_home, default_config_path, BridgeConfig};
+use crate::uci::process::probe_engine;
+
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+fn engines_dir() -> PathBuf {
+    cratemate_home().join("engines")
+}
+
+fn src_dir() -> PathBuf {
+    cratemate_home().join("src")
+}
+
+fn select_stockfish_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
+    let want_keywords: &[&str] = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        &[
+            "windows-x86-64-universal.zip",
+            "windows-x86-64-avx2.zip",
+            "windows-x86-64-sse41-popcnt.zip",
+            "windows-x86-64.zip",
+        ]
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        &["windows-arm64-universal.zip", "windows-arm64.zip"]
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        &[
+            "linux-x86-64-universal.tar.gz",
+            "ubuntu-x86-64-avx2.tar",
+            "ubuntu-x86-64-sse41-popcnt.tar",
+            "ubuntu-x86-64.tar",
+        ]
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        &["linux-arm64-universal.tar.gz"]
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        &[
+            "macos-universal.tar.gz",
+            "macos-m1-apple-silicon.tar",
+            "macos-apple-silicon.tar",
+        ]
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        &[
+            "macos-universal.tar.gz",
+            "macos-x86-64-avx2.tar",
+            "macos-x86-64.tar",
+        ]
+    } else {
+        &[]
+    };
+
+    for kw in want_keywords {
+        if let Some(found) = assets.iter().find(|a| a.name.to_lowercase().contains(kw)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub async fn install_stockfish(target_dir: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(target_dir)?;
+    let client = reqwest::Client::builder()
+        .user_agent("cratemate-setup/0.1")
+        .build()?;
+
+    info!("querying latest official Stockfish release...");
+    let release: GithubRelease = client
+        .get("https://api.github.com/repos/official-stockfish/Stockfish/releases/latest")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let asset = select_stockfish_asset(&release.assets)
+        .ok_or_else(|| anyhow!("no compatible Stockfish asset found in release {}", release.tag_name))?;
+
+    info!(release = %release.tag_name, asset = %asset.name, "downloading Stockfish...");
+    let bytes = client
+        .get(&asset.browser_download_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let dest = target_dir.join(format!("stockfish{ext}"));
+
+    if asset.name.ends_with(".zip") {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+        let mut extracted = false;
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i)?;
+            let name = file.name().to_lowercase();
+            if name.ends_with(".exe") && name.contains("stockfish") {
+                let mut out = std::fs::File::create(&dest)?;
+                std::io::copy(&mut file, &mut out)?;
+                extracted = true;
+                break;
+            }
+        }
+        if !extracted {
+            return Err(anyhow!("could not locate stockfish binary inside {}", asset.name));
+        }
+    } else {
+        #[cfg(not(windows))]
+        {
+            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(Cursor::new(bytes)));
+            let mut extracted = false;
+            for entry in archive.entries()? {
+                let mut entry = entry?;
+                let path = entry.path()?.to_path_buf();
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if fname.starts_with("stockfish") && !fname.contains('.') {
+                    entry.unpack(&dest)?;
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = std::fs::metadata(&dest)?.permissions();
+                    perms.set_mode(0o755);
+                    std::fs::set_permissions(&dest, perms)?;
+                    extracted = true;
+                    break;
+                }
+            }
+            if !extracted {
+                return Err(anyhow!("could not locate stockfish binary inside {}", asset.name));
+            }
+        }
+        #[cfg(windows)]
+        {
+            return Err(anyhow!("unexpected non-zip Stockfish archive on Windows: {}", asset.name));
+        }
+    }
+
+    info!(path = %dest.display(), "Stockfish installed");
+    Ok(dest)
+}
+
+fn find_make_binary() -> Option<&'static str> {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["mingw32-make", "make"]
+    } else {
+        &["make", "gmake"]
+    };
+    for c in candidates {
+        if Command::new(c).arg("--version").output().is_ok() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn find_git_usr_bin() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let out = Command::new("where").arg("git").output().ok()?;
+    let first = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .to_string();
+    let git_path = Path::new(&first);
+    // e.g. ...\Git\cmd\git.exe -> ...\Git\usr\bin
+    let usr_bin = git_path.parent()?.parent()?.join("usr").join("bin");
+    usr_bin.is_dir().then_some(usr_bin)
+}
+
+fn tool_exists(bin: &str) -> bool {
+    Command::new(bin).arg("--version").output().is_ok()
+}
+
+pub fn build_drawfish(target_dir: &Path) -> Result<PathBuf> {
+    if !tool_exists("git") {
+        return Err(anyhow!("`git` not found on PATH; install Git to clone nmrugg/Drawfish"));
+    }
+    if !tool_exists("g++") {
+        return Err(anyhow!(
+            "`g++` not found on PATH; install MinGW-w64 (Windows) or g++ (Linux/macOS)"
+        ));
+    }
+    let make_bin = find_make_binary().ok_or_else(|| {
+        anyhow!("`mingw32-make`/`make` not found on PATH; required to compile nmrugg/Drawfish")
+    })?;
+
+    std::fs::create_dir_all(target_dir)?;
+    let repo_dir = src_dir().join("drawfish");
+    if let Some(parent) = repo_dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    if !repo_dir.exists() {
+        info!("cloning https://github.com/nmrugg/Drawfish...");
+        let status = Command::new("git")
+            .args([
+                "clone",
+                "--depth",
+                "1",
+                "https://github.com/nmrugg/Drawfish.git",
+                &repo_dir.to_string_lossy(),
+            ])
+            .status()
+            .context("failed to invoke git clone")?;
+        if !status.success() {
+            return Err(anyhow!("git clone nmrugg/Drawfish failed with {status}"));
+        }
+    } else {
+        info!(dir = %repo_dir.display(), "Drawfish source already exists; pulling latest");
+        let _ = Command::new("git")
+            .args(["-C", &repo_dir.to_string_lossy(), "pull", "--ff-only"])
+            .status();
+    }
+
+    let make_src = repo_dir.join("src");
+    let arches = ["x86-64-modern", "x86-64"];
+    let mut built = false;
+    let git_usr_bin = find_git_usr_bin();
+    let base_path = std::env::var_os("PATH").unwrap_or_default();
+
+    for arch in arches {
+        info!(arch, make = make_bin, "building Drawfish...");
+        let mut cmd = Command::new(make_bin);
+        cmd.arg("-C").arg(&make_src).arg("build").arg(format!("ARCH={arch}"));
+        if cfg!(windows) {
+            cmd.arg("COMP=mingw");
+            if let Some(ref usr_bin) = git_usr_bin {
+                let mut paths = vec![usr_bin.clone()];
+                paths.extend(std::env::split_paths(&base_path));
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("PATH", joined);
+                }
+            }
+        }
+        let status = cmd.status().context("failed to invoke make")?;
+        if status.success() {
+            built = true;
+            break;
+        }
+    }
+
+    if !built {
+        return Err(anyhow!(
+            "failed to compile nmrugg/Drawfish (tried x86-64-modern and x86-64)"
+        ));
+    }
+
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let built_bin = [
+        make_src.join(format!("drawfish{ext}")),
+        make_src.join(format!("stockfish{ext}")),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
+    .ok_or_else(|| {
+        anyhow!(
+            "Drawfish build succeeded but expected binary missing in {}",
+            make_src.display()
+        )
+    })?;
+
+    let dest = target_dir.join(format!("drawfish{ext}"));
+    std::fs::copy(&built_bin, &dest)?;
+    info!(path = %dest.display(), "Drawfish built and installed");
+    Ok(dest)
+}
+
+pub async fn run_setup(config_path: &Path, skip_stockfish: bool, skip_drawfish: bool, force: bool) -> Result<()> {
+    let dir = engines_dir();
+    std::fs::create_dir_all(&dir)?;
+
+    if !skip_stockfish {
+        match install_stockfish(&dir).await {
+            Ok(p) => println!("[ok] Stockfish installed at {}", p.display()),
+            Err(err) => println!("[warn] Stockfish install failed: {err}"),
+        }
+    }
+
+    if !skip_drawfish {
+        match build_drawfish(&dir) {
+            Ok(p) => println!("[ok] Drawfish built at {}", p.display()),
+            Err(err) => println!("[warn] Drawfish build failed: {err}"),
+        }
+    }
+
+    if !config_path.exists() || force {
+        let cfg = BridgeConfig::default();
+        cfg.save(config_path)?;
+        println!("[ok] Wrote default config to {}", config_path.display());
+    } else {
+        println!(
+            "[skip] Config already exists at {} (pass --force to overwrite)",
+            config_path.display()
+        );
+    }
+
+    Ok(())
+}
+
+pub async fn run_doctor(config_path: &Path) -> Result<()> {
+    println!("Cratemate Doctor");
+    println!("================");
+
+    for tool in ["git", "g++"] {
+        if tool_exists(tool) {
+            println!("[ok]   {tool} found on PATH");
+        } else {
+            println!("[miss] {tool} not found on PATH (needed for building Drawfish)");
+        }
+    }
+    match find_make_binary() {
+        Some(m) => println!("[ok]   make tool found: {m}"),
+        None => println!("[miss] mingw32-make / make not found on PATH"),
+    }
+
+    let actual_cfg_path = if config_path.exists() {
+        config_path.to_path_buf()
+    } else {
+        default_config_path()
+    };
+
+    if actual_cfg_path.exists() {
+        println!("[ok]   config: {}", actual_cfg_path.display());
+    } else {
+        println!(
+            "[warn] config missing at {} (run `cratemate setup`)",
+            actual_cfg_path.display()
+        );
+    }
+
+    let cfg = BridgeConfig::load_or_default(&actual_cfg_path)?;
+
+    if let Some(ref book) = cfg.book.polyglot_path {
+        if book.exists() {
+            println!("[ok]   Polyglot book: {}", book.display());
+        } else {
+            println!("[warn] Polyglot book missing: {}", book.display());
+        }
+    } else {
+        println!("[info] Polyglot book: not configured");
+    }
+
+    if cfg.syzygy.paths.is_empty() {
+        println!("[info] Syzygy tablebases: not configured");
+    } else {
+        for p in &cfg.syzygy.paths {
+            if p.is_dir() {
+                println!("[ok]   Syzygy dir: {}", p.display());
+            } else {
+                println!("[warn] Syzygy dir missing: {}", p.display());
+            }
+        }
+    }
+
+    println!("\nEngines:");
+    for eng in &cfg.engines {
+        if !eng.path.exists() {
+            println!(
+                "[miss] {} ({}) -> {}",
+                eng.id,
+                eng.name,
+                eng.path.display()
+            );
+            continue;
+        }
+        match probe_engine(&eng.path).await {
+            Ok(id_name) => {
+                println!("[ok]   {} -> UCI OK ({})", eng.id, id_name);
+            }
+            Err(err) => {
+                println!("[fail] {} -> {err}", eng.id);
+            }
+        }
+    }
+
+    Ok(())
+}

@@ -1,0 +1,924 @@
+//! Axum WebSocket server bound to `127.0.0.1:<port>`.
+//!
+//! Security hardening:
+//! - Rejects web origins (including `https://www.chess.com`) with 403 Forbidden.
+//! - Allows only `chrome-extension://`, `moz-extension://`, or absent Origin (CLI/tests).
+//! - Optional `auth_token` checked on `Hello`.
+//! - `engines.toml` is strictly read-only from WebSocket.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::State;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::get;
+use axum::Router;
+use futures_util::{SinkExt, StreamExt};
+use shakmaty::Position;
+use tokio::sync::{mpsc, Mutex};
+use tracing::{error, info, warn};
+
+use crate::book::PolyglotBook;
+use crate::config::BridgeConfig;
+use crate::premove::evaluate_premove;
+use crate::protocol::{
+    ClientMessage, ClockState, EngineRole, EngineSummary, LastMoveInfo, PremoveMode,
+    RecommendationSource, Score, ServerMessage, StrategySpec, PROTOCOL_VERSION,
+};
+use crate::quality::classify_move;
+use crate::strategy::{
+    build_go_command, cccp, move_to_uci, parse_fen, parse_uci_move, random, select_best_depth_lines,
+    select_from_infos, to_pv_summaries,
+};
+use crate::syzygy::SyzygyProber;
+use crate::uci::pool::{run_managed_search, EnginePool, SlotKey};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<BridgeConfig>,
+    pub pool: Arc<Mutex<EnginePool>>,
+    pub book: Option<Arc<PolyglotBook>>,
+    pub syzygy: Option<Arc<SyzygyProber>>,
+    pub active_request_id: Arc<AtomicU64>,
+    pub active_ponder_id: Arc<AtomicU64>,
+    pub eval_cache: Arc<Mutex<HashMap<String, CachedEval>>>,
+}
+
+#[derive(Clone)]
+pub struct CachedEval {
+    pub best_uci: Option<String>,
+    pub pv1_score: Score,
+    pub pv2_score: Option<Score>,
+}
+
+impl AppState {
+    pub fn new(config: BridgeConfig) -> Self {
+        let book = config
+            .book
+            .polyglot_path
+            .as_ref()
+            .and_then(|p| match PolyglotBook::open(p) {
+                Ok(b) => {
+                    info!(path = %p.display(), "loaded Polyglot opening book");
+                    Some(Arc::new(b))
+                }
+                Err(err) => {
+                    warn!(path = %p.display(), error = %err, "failed to load Polyglot book");
+                    None
+                }
+            });
+        let syzygy = SyzygyProber::load(&config.syzygy.paths).map(Arc::new);
+        let config = Arc::new(config);
+        let pool = Arc::new(Mutex::new(EnginePool::new(Arc::clone(&config))));
+        Self {
+            config,
+            pool,
+            book,
+            syzygy,
+            active_request_id: Arc::new(AtomicU64::new(0)),
+            active_ponder_id: Arc::new(AtomicU64::new(0)),
+            eval_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn engine_summaries(&self) -> Vec<EngineSummary> {
+        self.config
+            .engines
+            .iter()
+            .map(|e| EngineSummary {
+                id: e.id.clone(),
+                name: e.name.clone(),
+                path: e.path.to_string_lossy().into_owned(),
+                exists: e.path.exists(),
+                threads: e.threads,
+                hash_mb: e.hash_mb,
+            })
+            .collect()
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health_handler))
+        .route("/ws", get(ws_upgrade_handler))
+        .with_state(state)
+}
+
+pub async fn serve(config: BridgeConfig) -> Result<()> {
+    let addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port).parse()?;
+    let state = AppState::new(config);
+    let pool_for_shutdown = Arc::clone(&state.pool);
+    let app = build_router(state);
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    info!(%addr, "cratemate-bridge listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("shutting down cratemate-bridge...");
+            pool_for_shutdown.lock().await.shutdown_all().await;
+        })
+        .await?;
+
+    Ok(())
+}
+
+async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "status": "ok",
+        "protocol_version": PROTOCOL_VERSION,
+        "engines": state.engine_summaries(),
+        "has_book": state.book.is_some(),
+        "has_syzygy": state.syzygy.is_some(),
+    }))
+}
+
+pub fn is_origin_allowed(origin: Option<&str>) -> bool {
+    match origin {
+        None => true,
+        Some(o) => {
+            o.starts_with("chrome-extension://")
+                || o.starts_with("moz-extension://")
+                || o.starts_with("extension://")
+        }
+    }
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn ws_upgrade_handler(
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> Response {
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    if !is_origin_allowed(origin) {
+        warn!(origin = ?origin, "rejected unauthorized WebSocket origin");
+        return (
+            StatusCode::FORBIDDEN,
+            "Origin not allowed. Only extension origins may connect.",
+        )
+            .into_response();
+    }
+
+    ws.on_upgrade(move |socket| handle_socket(socket, state))
+}
+
+async fn handle_socket(socket: WebSocket, state: AppState) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<ServerMessage>(256);
+
+    let writer = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if let Ok(json) = serde_json::to_string(&msg) {
+                if ws_tx.send(Message::Text(json.into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let requires_auth = state.config.effective_auth_token().is_some();
+    let mut authenticated = !requires_auth;
+
+    if authenticated {
+        let _ = out_tx
+            .send(ServerMessage::Ready {
+                protocol_version: PROTOCOL_VERSION,
+                engines: state.engine_summaries(),
+                has_book: state.book.is_some(),
+                has_syzygy: state.syzygy.is_some(),
+            })
+            .await;
+    }
+
+    while let Some(Ok(frame)) = ws_rx.next().await {
+        let text = match frame {
+            Message::Text(t) => t,
+            Message::Close(_) => break,
+            _ => continue,
+        };
+
+        let msg: ClientMessage = match serde_json::from_str(&text) {
+            Ok(m) => m,
+            Err(err) => {
+                let _ = out_tx
+                    .send(ServerMessage::Error {
+                        request_id: None,
+                        code: "invalid_message".into(),
+                        message: err.to_string(),
+                    })
+                    .await;
+                continue;
+            }
+        };
+
+        match msg {
+            ClientMessage::Hello { auth_token, .. } => {
+                if let Some(expected) = state.config.effective_auth_token() {
+                    let provided = auth_token.as_deref().unwrap_or("");
+                    if !constant_time_eq(expected, provided) {
+                        let _ = out_tx
+                            .send(ServerMessage::Error {
+                                request_id: None,
+                                code: "unauthorized".into(),
+                                message: "invalid auth_token".into(),
+                            })
+                            .await;
+                        continue;
+                    }
+                }
+                authenticated = true;
+                let _ = out_tx
+                    .send(ServerMessage::Ready {
+                        protocol_version: PROTOCOL_VERSION,
+                        engines: state.engine_summaries(),
+                        has_book: state.book.is_some(),
+                        has_syzygy: state.syzygy.is_some(),
+                    })
+                    .await;
+            }
+            _ if !authenticated => {
+                let _ = out_tx
+                    .send(ServerMessage::Error {
+                        request_id: None,
+                        code: "unauthorized".into(),
+                        message: "send hello with valid auth_token first".into(),
+                    })
+                    .await;
+            }
+            ClientMessage::ListEngines => {
+                let _ = out_tx
+                    .send(ServerMessage::Engines {
+                        engines: state.engine_summaries(),
+                    })
+                    .await;
+            }
+            ClientMessage::Stop { .. } => {
+                state.active_request_id.fetch_add(1, Ordering::SeqCst);
+                state.active_ponder_id.fetch_add(1, Ordering::SeqCst);
+                state.pool.lock().await.cancel_all().await;
+            }
+            ClientMessage::Analyze {
+                request_id,
+                fen,
+                history_uci,
+                strategy,
+                arena,
+                clocks,
+                continuous,
+                use_book,
+                use_syzygy,
+                quality_enabled,
+                last_move,
+                ..
+            } => {
+                state.active_request_id.store(request_id, Ordering::SeqCst);
+                state.active_ponder_id.fetch_add(1, Ordering::SeqCst);
+
+                let st = state.clone();
+                let tx = out_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = handle_analyze(
+                        st,
+                        tx.clone(),
+                        request_id,
+                        fen,
+                        history_uci,
+                        strategy,
+                        arena,
+                        clocks,
+                        continuous,
+                        use_book,
+                        use_syzygy,
+                        quality_enabled,
+                        last_move,
+                    )
+                    .await
+                    {
+                        error!(request_id, error = %err, "analyze failed");
+                        let _ = tx
+                            .send(ServerMessage::Error {
+                                request_id: Some(request_id),
+                                code: "analyze_error".into(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                });
+            }
+            ClientMessage::Ponder {
+                request_id,
+                fen,
+                clocks,
+                premove_mode,
+                ..
+            } => {
+                state.active_ponder_id.store(request_id, Ordering::SeqCst);
+                let st = state.clone();
+                let tx = out_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(err) =
+                        handle_ponder(st, tx.clone(), request_id, fen, clocks, premove_mode).await
+                    {
+                        warn!(request_id, error = %err, "ponder failed");
+                    }
+                });
+            }
+        }
+    }
+
+    state.pool.lock().await.cancel_all().await;
+    drop(out_tx);
+    let _ = writer.await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_analyze(
+    state: AppState,
+    tx: mpsc::Sender<ServerMessage>,
+    request_id: u64,
+    fen: String,
+    history_uci: Vec<String>,
+    strategy: StrategySpec,
+    arena: Option<StrategySpec>,
+    clocks: Option<ClockState>,
+    continuous: bool,
+    use_book: bool,
+    use_syzygy: bool,
+    quality_enabled: bool,
+    last_move: Option<LastMoveInfo>,
+) -> Result<()> {
+    let pos = parse_fen(&fen)?;
+    if pos.legal_moves().is_empty() {
+        return Ok(());
+    }
+
+    // Optional live move quality check for the move that produced `fen`.
+    if quality_enabled {
+        if let Some(lm) = last_move {
+            let st_q = state.clone();
+            let tx_q = tx.clone();
+            let fen_q = fen.clone();
+            let clocks_q = clocks.clone();
+            tokio::spawn(async move {
+                run_quality_check(st_q, tx_q, fen_q, lm, clocks_q).await;
+            });
+        }
+    }
+
+    // Single legal move short-circuit (zero search overhead).
+    let legal = pos.legal_moves();
+    if legal.len() == 1 && arena.is_none() {
+        let only_uci = move_to_uci(legal[0]);
+        let _ = tx
+            .send(ServerMessage::Recommendation {
+                request_id,
+                role: EngineRole::Primary,
+                engine_id: "shakmaty".into(),
+                strategy: strategy.name().into(),
+                uci_move: only_uci,
+                score: None,
+                source: RecommendationSource::Heuristic,
+                book_candidates: None,
+                top_pvs: None,
+            })
+            .await;
+        return Ok(());
+    }
+
+    // Syzygy tablebase hit (only for best/drawfish-like play when enabled).
+    if use_syzygy && matches!(strategy, StrategySpec::Best { .. }) {
+        if let Some(ref syz) = state.syzygy {
+            if let Ok(Some(hit)) = syz.probe(&pos) {
+                let _ = tx
+                    .send(ServerMessage::Recommendation {
+                        request_id,
+                        role: EngineRole::Primary,
+                        engine_id: "syzygy".into(),
+                        strategy: strategy.name().into(),
+                        uci_move: hit.uci_move,
+                        score: Some(hit.score),
+                        source: RecommendationSource::Syzygy,
+                        book_candidates: None,
+                        top_pvs: None,
+                    })
+                    .await;
+                return Ok(());
+            }
+        }
+    }
+
+    // Polyglot opening book hit (only for non-sabotage standard strategies).
+    if use_book
+        && history_uci.len() <= state.config.book.max_ply as usize
+        && matches!(
+            strategy,
+            StrategySpec::Best { .. } | StrategySpec::HumanizedTopN { .. }
+        )
+    {
+        if let Some(ref book) = state.book {
+            if let Ok(Some(pick)) = book.probe(&pos) {
+                let _ = tx
+                    .send(ServerMessage::Recommendation {
+                        request_id,
+                        role: EngineRole::Primary,
+                        engine_id: "polyglot".into(),
+                        strategy: strategy.name().into(),
+                        uci_move: pick.uci,
+                        score: None,
+                        source: RecommendationSource::Book,
+                        book_candidates: Some(pick.candidates),
+                        top_pvs: None,
+                    })
+                    .await;
+                return Ok(());
+            }
+        }
+    }
+
+    // Same-engine Arena splits threads between Primary and Arena slots.
+    let same_engine_arena = match &arena {
+        Some(a) if a.uses_engine() && strategy.uses_engine() => {
+            let p_id = strategy
+                .requested_engine_id()
+                .unwrap_or_else(|| strategy.default_engine_id());
+            let a_id = a
+                .requested_engine_id()
+                .unwrap_or_else(|| a.default_engine_id());
+            p_id == a_id
+        }
+        _ => false,
+    };
+
+    // Spawn Primary and Arena independently so Primary never waits for Arena.
+    let st_p = state.clone();
+    let tx_p = tx.clone();
+    let fen_p = fen.clone();
+    let pos_p = pos.clone();
+    let clocks_p = clocks.clone();
+    tokio::spawn(async move {
+        if let Err(err) = run_strategy_slot(
+            st_p,
+            tx_p.clone(),
+            SlotKey::Primary,
+            EngineRole::Primary,
+            request_id,
+            fen_p,
+            pos_p,
+            strategy,
+            clocks_p,
+            continuous,
+            same_engine_arena,
+        )
+        .await
+        {
+            let _ = tx_p
+                .send(ServerMessage::Error {
+                    request_id: Some(request_id),
+                    code: "primary_engine_error".into(),
+                    message: err.to_string(),
+                })
+                .await;
+        }
+    });
+
+    if let Some(arena_spec) = arena {
+        let st_a = state.clone();
+        let tx_a = tx.clone();
+        let fen_a = fen;
+        let pos_a = pos;
+        tokio::spawn(async move {
+            if let Err(err) = run_strategy_slot(
+                st_a,
+                tx_a.clone(),
+                SlotKey::Arena,
+                EngineRole::Arena,
+                request_id,
+                fen_a,
+                pos_a,
+                arena_spec,
+                clocks,
+                continuous,
+                same_engine_arena,
+            )
+            .await
+            {
+                let _ = tx_a
+                    .send(ServerMessage::Error {
+                        request_id: Some(request_id),
+                        code: "arena_engine_error".into(),
+                        message: err.to_string(),
+                    })
+                    .await;
+            }
+        });
+    } else {
+        state.pool.lock().await.cancel_slot(&SlotKey::Arena).await;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_strategy_slot(
+    state: AppState,
+    tx: mpsc::Sender<ServerMessage>,
+    slot: SlotKey,
+    role: EngineRole,
+    request_id: u64,
+    fen: String,
+    pos: shakmaty::Chess,
+    strategy: StrategySpec,
+    clocks: Option<ClockState>,
+    continuous: bool,
+    split_threads: bool,
+) -> Result<()> {
+    // Non-UCI local heuristic strategies.
+    match strategy {
+        StrategySpec::Cccp => {
+            if let Some(mv) = cccp::pick_cccp_move(&pos) {
+                let _ = tx
+                    .send(ServerMessage::Recommendation {
+                        request_id,
+                        role,
+                        engine_id: "cccp".into(),
+                        strategy: "cccp".into(),
+                        uci_move: mv,
+                        score: None,
+                        source: RecommendationSource::Heuristic,
+                        book_candidates: None,
+                        top_pvs: None,
+                    })
+                    .await;
+            }
+            return Ok(());
+        }
+        StrategySpec::Random => {
+            if let Some(mv) = random::pick_random_move(&pos) {
+                let _ = tx
+                    .send(ServerMessage::Recommendation {
+                        request_id,
+                        role,
+                        engine_id: "random".into(),
+                        strategy: "random".into(),
+                        uci_move: mv,
+                        score: None,
+                        source: RecommendationSource::Heuristic,
+                        book_candidates: None,
+                        top_pvs: None,
+                    })
+                    .await;
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let req_engine_id = strategy
+        .requested_engine_id()
+        .unwrap_or_else(|| strategy.default_engine_id())
+        .to_string();
+
+    let threads_override = if split_threads {
+        let base = state
+            .config
+            .find_engine(&req_engine_id)
+            .map(|e| e.threads)
+            .unwrap_or(2);
+        Some((base / 2).max(1))
+    } else {
+        None
+    };
+
+    let (handle, engine_id, cancel_rx) = state
+        .pool
+        .lock()
+        .await
+        .ensure_slot(slot, &req_engine_id, threads_override)
+        .await?;
+
+    let (multipv, elo, go_cmd, hard_timeout) =
+        build_go_command(&pos, &strategy, clocks.as_ref(), continuous);
+
+    let tx_info = tx.clone();
+    let eid_info = engine_id.clone();
+    let active_req = Arc::clone(&state.active_request_id);
+    let outcome = run_managed_search(
+        handle,
+        fen.clone(),
+        multipv,
+        elo,
+        go_cmd,
+        hard_timeout,
+        cancel_rx,
+        move |info| {
+            if active_req.load(Ordering::SeqCst) != request_id {
+                return;
+            }
+            if let Some(score) = info.score {
+                let _ = tx_info.try_send(ServerMessage::EngineInfo {
+                    request_id,
+                    role,
+                    engine_id: eid_info.clone(),
+                    depth: info.depth.unwrap_or(0),
+                    multipv: info.multipv,
+                    score,
+                    nps: info.nps,
+                    time_ms: info.time_ms,
+                    pv: info.pv,
+                });
+            }
+        },
+    )
+    .await?;
+
+    if state.active_request_id.load(Ordering::SeqCst) != request_id {
+        return Ok(());
+    }
+
+    if let Some(outcome) = outcome {
+        // Cache standard Stockfish evals for reuse in Move Quality classification.
+        if role == EngineRole::Primary && engine_id == "stockfish" {
+            let (_, lines) = select_best_depth_lines(&outcome.infos, 2);
+            let mut sorted = lines;
+            sorted.sort_by_key(|l| l.multipv);
+            if let Some(pv1) = sorted.first().and_then(|l| l.score) {
+                let best_uci = sorted.first().and_then(|l| l.pv.first()).cloned();
+                let pv2_score = sorted.get(1).and_then(|l| l.score);
+                state.eval_cache.lock().await.insert(
+                    fen,
+                    CachedEval {
+                        best_uci,
+                        pv1_score: pv1,
+                        pv2_score,
+                    },
+                );
+            }
+        }
+
+        let sel = select_from_infos(&pos, &strategy, &outcome.best_move, &outcome.infos)?;
+        let _ = tx
+            .send(ServerMessage::Recommendation {
+                request_id,
+                role,
+                engine_id,
+                strategy: strategy.name().into(),
+                uci_move: sel.uci_move,
+                score: sel.score,
+                source: RecommendationSource::Engine,
+                book_candidates: None,
+                top_pvs: if sel.top_pvs.is_empty() {
+                    None
+                } else {
+                    Some(sel.top_pvs)
+                },
+            })
+            .await;
+    }
+
+    Ok(())
+}
+
+async fn handle_ponder(
+    state: AppState,
+    tx: mpsc::Sender<ServerMessage>,
+    request_id: u64,
+    fen: String,
+    clocks: Option<ClockState>,
+    premove_mode: PremoveMode,
+) -> Result<()> {
+    let pos = parse_fen(&fen)?;
+    if pos.legal_moves().is_empty() {
+        return Ok(());
+    }
+
+    let (handle, engine_id, cancel_rx) = state
+        .pool
+        .lock()
+        .await
+        .ensure_slot(SlotKey::Primary, "stockfish", None)
+        .await?;
+
+    let multipv = 2.min(pos.legal_moves().len() as u16).max(1);
+    let tx_info = tx.clone();
+    let eid_info = engine_id.clone();
+    let active_ponder = Arc::clone(&state.active_ponder_id);
+
+    let outcome = run_managed_search(
+        handle,
+        fen,
+        multipv,
+        None,
+        "go movetime 600".into(),
+        Duration::from_millis(1800),
+        cancel_rx,
+        move |info| {
+            if active_ponder.load(Ordering::SeqCst) != request_id {
+                return;
+            }
+            if let Some(score) = info.score {
+                let _ = tx_info.try_send(ServerMessage::EngineInfo {
+                    request_id,
+                    role: EngineRole::Ponder,
+                    engine_id: eid_info.clone(),
+                    depth: info.depth.unwrap_or(0),
+                    multipv: info.multipv,
+                    score,
+                    nps: info.nps,
+                    time_ms: info.time_ms,
+                    pv: info.pv,
+                });
+            }
+        },
+    )
+    .await?;
+
+    if state.active_ponder_id.load(Ordering::SeqCst) != request_id {
+        return Ok(());
+    }
+
+    if let Some(outcome) = outcome {
+        let (_, lines) = select_best_depth_lines(&outcome.infos, multipv as usize);
+        let pvs = to_pv_summaries(&lines);
+        let Some(pv1) = pvs.first() else {
+            return Ok(());
+        };
+        if pv1.pv.len() < 2 {
+            return Ok(());
+        }
+        let opp_expected = &pv1.pv[0];
+        let reply_move = &pv1.pv[1];
+        let pv2_score = pvs.get(1).map(|p| p.score);
+        let verdict = evaluate_premove(
+            &pos,
+            opp_expected,
+            reply_move,
+            Some(pv1.score),
+            pv2_score,
+            clocks.as_ref(),
+            &premove_mode,
+        );
+        let _ = tx
+            .send(ServerMessage::PremoveVerdict {
+                request_id,
+                opp_expected: verdict.opp_expected,
+                reply_move: verdict.reply_move,
+                approved: verdict.approved,
+                reason: verdict.reason,
+                mode: premove_mode,
+            })
+            .await;
+    }
+
+    Ok(())
+}
+
+async fn run_quality_check(
+    state: AppState,
+    tx: mpsc::Sender<ServerMessage>,
+    after_fen: String,
+    lm: LastMoveInfo,
+    clocks: Option<ClockState>,
+) {
+    // Skip background eval in deep bullet time scrambles (< 30s).
+    if let Some(c) = clocks {
+        if c.wtime_ms.min(c.btime_ms) < 30_000 {
+            return;
+        }
+    }
+    let Ok(pos_before) = parse_fen(&lm.prev_fen) else {
+        return;
+    };
+    if parse_uci_move(&pos_before, &lm.played_uci).is_err() {
+        return;
+    }
+
+    let before_cached = {
+        let cache = state.eval_cache.lock().await;
+        cache.get(&lm.prev_fen).cloned()
+    };
+
+    let before_eval = match before_cached {
+        Some(c) if c.pv2_score.is_some() => c,
+        _ => {
+            let Ok((handle, _, cancel_rx)) = state
+                .pool
+                .lock()
+                .await
+                .ensure_slot(SlotKey::Quality, "stockfish", Some(1))
+                .await
+            else {
+                return;
+            };
+            let Ok(Some(outcome)) = run_managed_search(
+                handle,
+                lm.prev_fen.clone(),
+                2,
+                None,
+                "go depth 12 movetime 200".into(),
+                Duration::from_millis(1200),
+                cancel_rx,
+                |_| {},
+            )
+            .await
+            else {
+                return;
+            };
+            let (_, lines) = select_best_depth_lines(&outcome.infos, 2);
+            let mut sorted = lines;
+            sorted.sort_by_key(|l| l.multipv);
+            let Some(pv1) = sorted.first().and_then(|l| l.score) else {
+                return;
+            };
+            let ev = CachedEval {
+                best_uci: sorted.first().and_then(|l| l.pv.first()).cloned(),
+                pv1_score: pv1,
+                pv2_score: sorted.get(1).and_then(|l| l.score),
+            };
+            state
+                .eval_cache
+                .lock()
+                .await
+                .insert(lm.prev_fen.clone(), ev.clone());
+            ev
+        }
+    };
+
+    let after_eval = match {
+        let cache = state.eval_cache.lock().await;
+        cache.get(&after_fen).cloned()
+    } {
+        Some(c) => c,
+        None => {
+            let Ok((handle, _, cancel_rx)) = state
+                .pool
+                .lock()
+                .await
+                .ensure_slot(SlotKey::Quality, "stockfish", Some(1))
+                .await
+            else {
+                return;
+            };
+            let Ok(Some(outcome)) = run_managed_search(
+                handle,
+                after_fen.clone(),
+                1,
+                None,
+                "go depth 12 movetime 200".into(),
+                Duration::from_millis(1200),
+                cancel_rx,
+                |_| {},
+            )
+            .await
+            else {
+                return;
+            };
+            let (_, lines) = select_best_depth_lines(&outcome.infos, 1);
+            let Some(pv1) = lines.first().and_then(|l| l.score) else {
+                return;
+            };
+            CachedEval {
+                best_uci: lines.first().and_then(|l| l.pv.first()).cloned(),
+                pv1_score: pv1,
+                pv2_score: None,
+            }
+        }
+    };
+
+    let played_score_mover = after_eval.pv1_score.negate();
+    let result = classify_move(
+        &pos_before,
+        &lm.played_uci,
+        before_eval.best_uci.as_deref(),
+        before_eval.pv1_score,
+        before_eval.pv2_score,
+        played_score_mover,
+    );
+
+    let _ = tx
+        .send(ServerMessage::MoveQuality {
+            ply_fen: after_fen,
+            played_uci: lm.played_uci,
+            classification: result.classification,
+            win_prob_loss: result.win_prob_loss,
+            best_uci: result.best_uci,
+        })
+        .await;
+}
