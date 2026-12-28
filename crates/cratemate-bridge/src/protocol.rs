@@ -48,8 +48,8 @@ impl Score {
     pub fn approx_cp(self) -> i32 {
         match self {
             Score::Cp(cp) => cp,
-            Score::Mate(m) if m > 0 => 30_000 - (m as i32) * 100,
-            Score::Mate(m) => -30_000 - (m as i32) * 100,
+            Score::Mate(m) if m > 0 => 30_000 - (m.min(25) as i32) * 1000,
+            Score::Mate(m) => -30_000 - (m.max(-25) as i32) * 1000,
         }
     }
 
@@ -439,5 +439,45 @@ mod tests {
         assert_eq!(cp_zero.cmp_best(cp_pos), Ordering::Less);
         assert_eq!(cp_pos.cmp_best(m_plus_3), Ordering::Less);
         assert_eq!(m_plus_3.cmp_best(m_plus_1), Ordering::Less);
+    }
+
+    #[test]
+    fn approx_cp_mate_spacing_is_1000_and_monotonic() {
+        assert_eq!(Score::Mate(-1).approx_cp(), -29_000);
+        assert_eq!(Score::Mate(-2).approx_cp(), -28_000);
+        assert_eq!(Score::Mate(-3).approx_cp(), -27_000);
+        assert_eq!(
+            Score::Mate(-3).approx_cp() - Score::Mate(-2).approx_cp(),
+            1000
+        );
+        assert_eq!(
+            Score::Mate(1).approx_cp() - Score::Mate(2).approx_cp(),
+            1000
+        );
+
+        let ordered = [
+            Score::Mate(0),
+            Score::Mate(-1),
+            Score::Mate(-2),
+            Score::Mate(-3),
+            Score::Mate(-25),
+            Score::Cp(-500),
+            Score::Cp(0),
+            Score::Cp(500),
+            Score::Mate(25),
+            Score::Mate(3),
+            Score::Mate(2),
+            Score::Mate(1),
+        ];
+        for pair in ordered.windows(2) {
+            assert!(
+                pair[0].approx_cp() < pair[1].approx_cp(),
+                "expected {:?} ({}) < {:?} ({})",
+                pair[0],
+                pair[0].approx_cp(),
+                pair[1],
+                pair[1].approx_cp()
+            );
+        }
     }
 }

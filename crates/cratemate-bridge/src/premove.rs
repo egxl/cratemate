@@ -3,8 +3,8 @@
 //! Safety guarantee for `PremoveMode::Safe`:
 //! Approves `my_reply` after `opp_expected` ONLY when:
 //! 1. Opponent has exactly 1 legal move (forced), OR
-//! 2. `my_reply` is legal after `opp_expected` AND strictly illegal after EVERY
-//!    other legal opponent move (verified via `shakmaty`).
+//! 2. `my_reply` is legal after `opp_expected` AND for EVERY other legal opponent move
+//!    it is either strictly illegal OR delivers immediate checkmate (`#1`).
 
 use shakmaty::{Chess, Color, Position};
 
@@ -17,6 +17,40 @@ pub struct PremoveDecision {
     pub reply_move: String,
     pub approved: bool,
     pub reason: String,
+}
+
+fn evaluate_safe_premove(
+    pos: &Chess,
+    opp_move: shakmaty::Move,
+    my_reply_uci: &str,
+) -> Option<&'static str> {
+    let opp_legal = pos.legal_moves();
+    if opp_legal.len() <= 1 {
+        return Some("forced_single_reply");
+    }
+
+    let mut used_mate_branch = false;
+    for alt in opp_legal {
+        if alt == opp_move {
+            continue;
+        }
+        let mut after_alt = pos.clone();
+        after_alt.play_unchecked(alt);
+        if let Ok(reply_alt) = parse_uci_move(&after_alt, my_reply_uci) {
+            let mut after_alt_reply = after_alt;
+            after_alt_reply.play_unchecked(reply_alt);
+            if !after_alt_reply.is_checkmate() {
+                return None;
+            }
+            used_mate_branch = true;
+        }
+    }
+
+    Some(if used_mate_branch {
+        "safe_unique_or_mate"
+    } else {
+        "safe_unique_legality"
+    })
 }
 
 pub fn evaluate_premove(
@@ -87,31 +121,21 @@ pub fn evaluate_premove(
             (Some(_), None) => i32::MAX, // Only 1 legal move
             _ => 0,
         };
-        return if gap >= min_gap_cp {
-            approve("aggressive_gap_met")
-        } else {
-            deny("aggressive_gap_too_small")
-        };
-    }
-
-    // Strict Unique-Legality Safe Mode
-    let opp_legal = pos.legal_moves();
-    if opp_legal.len() <= 1 {
-        return approve("forced_single_reply");
-    }
-
-    for alt in opp_legal {
-        if alt == opp_move {
-            continue;
+        if gap >= min_gap_cp {
+            return approve("aggressive_gap_met");
         }
-        let mut after_alt = pos.clone();
-        after_alt.play_unchecked(alt);
-        if parse_uci_move(&after_alt, my_reply_uci).is_ok() {
-            return deny("ambiguous_premove_branch");
+        if let Some(safe_reason) = evaluate_safe_premove(pos, opp_move, my_reply_uci) {
+            return approve(safe_reason);
         }
+        return deny("aggressive_gap_too_small");
     }
 
-    approve("safe_unique_legality")
+    // Strict Unique-Legality or Checkmate Safe Mode
+    if let Some(safe_reason) = evaluate_safe_premove(pos, opp_move, my_reply_uci) {
+        approve(safe_reason)
+    } else {
+        deny("ambiguous_premove_branch")
+    }
 }
 
 #[cfg(test)]
@@ -189,5 +213,58 @@ mod tests {
         );
         assert!(v_low.approved);
         assert!(!v_high.approved);
+    }
+
+    #[test]
+    fn safe_approves_checkmate_premove_across_all_legal_alternatives() {
+        // Black (opp) to move has 2 legal moves: a7a6 and a7a5 (Kh8 has no squares).
+        // White's reply b1b8 (Rb8#) is legal and delivers checkmate after BOTH moves.
+        let pos = parse_fen("7k/p4K2/6P1/8/8/8/8/1R6 b - - 0 1").unwrap();
+        assert_eq!(pos.legal_moves().len(), 2);
+        let verdict = evaluate_premove(&pos, "a7a6", "b1b8", None, None, None, &PremoveMode::Safe);
+        assert!(verdict.approved);
+        assert_eq!(verdict.reason, "safe_unique_or_mate");
+    }
+
+    #[test]
+    fn safe_denies_when_alternative_leaves_reply_legal_and_non_mating() {
+        // Black (opp) to move: after a7a6, b1b8 is Rb8#,
+        // but after h7h6, b1b8 is legal (Rb8+) and NOT checkmate (Kh7 escapes).
+        let pos = parse_fen("6k1/p4ppp/8/8/8/8/8/1R2K3 b - - 0 1").unwrap();
+        let verdict = evaluate_premove(&pos, "a7a6", "b1b8", None, None, None, &PremoveMode::Safe);
+        assert!(!verdict.approved);
+        assert_eq!(verdict.reason, "ambiguous_premove_branch");
+    }
+
+    #[test]
+    fn aggressive_approves_mate_distance_gap_with_default_threshold() {
+        let pos = parse_fen("4k3/8/2p5/3p4/4P3/2N5/8/4K3 w - - 0 1").unwrap();
+        let verdict = evaluate_premove(
+            &pos,
+            "e4d5",
+            "c6d5",
+            Some(Score::Mate(-3)),
+            Some(Score::Mate(-2)),
+            None,
+            &PremoveMode::Aggressive { min_gap_cp: 120 },
+        );
+        assert!(verdict.approved);
+        assert_eq!(verdict.reason, "aggressive_gap_met");
+    }
+
+    #[test]
+    fn aggressive_approves_equal_length_mate_when_safe_checkmate_holds() {
+        let pos = parse_fen("7k/p4K2/6P1/8/8/8/8/1R6 b - - 0 1").unwrap();
+        let verdict = evaluate_premove(
+            &pos,
+            "a7a6",
+            "b1b8",
+            Some(Score::Mate(-2)),
+            Some(Score::Mate(-2)),
+            None,
+            &PremoveMode::Aggressive { min_gap_cp: 120 },
+        );
+        assert!(verdict.approved);
+        assert_eq!(verdict.reason, "safe_unique_or_mate");
     }
 }

@@ -6,10 +6,10 @@
 //! - Optional `auth_token` checked on `Hello`.
 //! - `engines.toml` is strictly read-only from WebSocket.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -20,7 +20,8 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
-use shakmaty::Position;
+use shakmaty::fen::Fen;
+use shakmaty::{Chess, EnPassantMode, Position};
 use tokio::sync::{mpsc, Mutex};
 use tracing::{error, info, warn};
 
@@ -37,6 +38,7 @@ use crate::strategy::{
     select_from_infos, to_pv_summaries,
 };
 use crate::syzygy::SyzygyProber;
+use crate::uci::codec::ParsedInfo;
 use crate::uci::pool::{run_managed_search, EnginePool, SlotKey};
 
 #[derive(Clone)]
@@ -218,6 +220,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         let msg: ClientMessage = match serde_json::from_str(&text) {
             Ok(m) => m,
             Err(err) => {
+                warn!(error = %err, "rejected invalid client message");
                 let _ = out_tx
                     .send(ServerMessage::Error {
                         request_id: None,
@@ -696,6 +699,30 @@ async fn run_strategy_slot(
     Ok(())
 }
 
+fn find_immediate_mate_or_only_move(pos: &Chess) -> Option<String> {
+    let legal = pos.legal_moves();
+    if legal.len() == 1 {
+        return Some(move_to_uci(legal[0]));
+    }
+    for mv in legal {
+        let mut next = pos.clone();
+        next.play_unchecked(mv);
+        if next.is_checkmate() {
+            return Some(move_to_uci(mv));
+        }
+    }
+    None
+}
+
+type VerdictKey = (String, bool, String);
+
+struct MultiMovePonderStream {
+    by_depth: BTreeMap<u16, BTreeMap<u16, ParsedInfo>>,
+    last_evaluated_depth: u16,
+    last_emitted: Option<VerdictKey>,
+    ever_approved: bool,
+}
+
 async fn handle_ponder(
     state: AppState,
     tx: mpsc::Sender<ServerMessage>,
@@ -705,10 +732,180 @@ async fn handle_ponder(
     premove_mode: PremoveMode,
 ) -> Result<()> {
     let pos = parse_fen(&fen)?;
-    if pos.legal_moves().is_empty() {
+    let opp_legal = pos.legal_moves();
+    if opp_legal.is_empty() {
         return Ok(());
     }
 
+    // 1-legal-opponent-move fast-path
+    if opp_legal.len() == 1 {
+        let opp_move = opp_legal[0];
+        let opp_expected = move_to_uci(opp_move);
+        let mut after_opp = pos.clone();
+        after_opp.play_unchecked(opp_move);
+
+        if let Some(reply_move) = find_immediate_mate_or_only_move(&after_opp) {
+            let verdict = evaluate_premove(
+                &pos,
+                &opp_expected,
+                &reply_move,
+                None,
+                None,
+                clocks.as_ref(),
+                &premove_mode,
+            );
+            let _ = tx
+                .send(ServerMessage::PremoveVerdict {
+                    request_id,
+                    opp_expected: verdict.opp_expected,
+                    reply_move: verdict.reply_move,
+                    approved: verdict.approved,
+                    reason: verdict.reason,
+                    mode: premove_mode,
+                })
+                .await;
+            return Ok(());
+        }
+
+        let after_opp_fen = Fen::from_position(&after_opp, EnPassantMode::Legal).to_string();
+        let (handle, engine_id, cancel_rx) = state
+            .pool
+            .lock()
+            .await
+            .ensure_slot(SlotKey::Primary, "stockfish", None)
+            .await?;
+
+        let last_emitted: Arc<StdMutex<Option<VerdictKey>>> = Arc::new(StdMutex::new(None));
+        let last_emitted_info = Arc::clone(&last_emitted);
+        let tx_info = tx.clone();
+        let eid_info = engine_id.clone();
+        let active_ponder = Arc::clone(&state.active_ponder_id);
+        let pos_info = pos.clone();
+        let opp_expected_info = opp_expected.clone();
+        let clocks_info = clocks.clone();
+        let mode_info = premove_mode.clone();
+
+        let outcome = run_managed_search(
+            handle,
+            after_opp_fen,
+            1,
+            None,
+            "go movetime 250".into(),
+            Duration::from_millis(1000),
+            cancel_rx,
+            move |info| {
+                if active_ponder.load(Ordering::SeqCst) != request_id {
+                    return;
+                }
+                if let Some(score) = info.score {
+                    let _ = tx_info.try_send(ServerMessage::EngineInfo {
+                        request_id,
+                        role: EngineRole::Ponder,
+                        engine_id: eid_info.clone(),
+                        depth: info.depth.unwrap_or(0),
+                        multipv: info.multipv,
+                        score,
+                        nps: info.nps,
+                        time_ms: info.time_ms,
+                        pv: info.pv.clone(),
+                    });
+
+                    let ready = !info.is_bound
+                        && (info.depth.unwrap_or(0) >= 12 || matches!(score, Score::Mate(_)));
+                    if ready {
+                        if let Some(reply_move) = info.pv.first() {
+                            let verdict = evaluate_premove(
+                                &pos_info,
+                                &opp_expected_info,
+                                reply_move,
+                                Some(score.negate()),
+                                None,
+                                clocks_info.as_ref(),
+                                &mode_info,
+                            );
+                            let key = (
+                                verdict.reply_move.clone(),
+                                verdict.approved,
+                                verdict.reason.clone(),
+                            );
+                            let should_emit = {
+                                let mut guard = last_emitted_info.lock().unwrap();
+                                if guard.as_ref() != Some(&key) {
+                                    *guard = Some(key);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if should_emit {
+                                let _ = tx_info.try_send(ServerMessage::PremoveVerdict {
+                                    request_id,
+                                    opp_expected: verdict.opp_expected,
+                                    reply_move: verdict.reply_move,
+                                    approved: verdict.approved,
+                                    reason: verdict.reason,
+                                    mode: mode_info.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .await?;
+
+        if state.active_ponder_id.load(Ordering::SeqCst) != request_id {
+            return Ok(());
+        }
+
+        if let Some(outcome) = outcome {
+            let (_, lines) = select_best_depth_lines(&outcome.infos, 1);
+            let pvs = to_pv_summaries(&lines);
+            let pv1 = pvs.first();
+            let reply_move = if !outcome.best_move.is_empty() && outcome.best_move != "(none)" {
+                outcome.best_move.clone()
+            } else if let Some(m) = pv1.and_then(|p| p.pv.first()) {
+                m.clone()
+            } else {
+                return Ok(());
+            };
+            let pv1_score = pv1.map(|p| p.score.negate());
+            let verdict = evaluate_premove(
+                &pos,
+                &opp_expected,
+                &reply_move,
+                pv1_score,
+                None,
+                clocks.as_ref(),
+                &premove_mode,
+            );
+            let key = (
+                verdict.reply_move.clone(),
+                verdict.approved,
+                verdict.reason.clone(),
+            );
+            let should_emit = {
+                let guard = last_emitted.lock().unwrap();
+                guard.as_ref() != Some(&key)
+            };
+            if should_emit {
+                let _ = tx
+                    .send(ServerMessage::PremoveVerdict {
+                        request_id,
+                        opp_expected: verdict.opp_expected,
+                        reply_move: verdict.reply_move,
+                        approved: verdict.approved,
+                        reason: verdict.reason,
+                        mode: premove_mode,
+                    })
+                    .await;
+            }
+        }
+
+        return Ok(());
+    }
+
+    // Multi-move early streaming verdict
     let (handle, engine_id, cancel_rx) = state
         .pool
         .lock()
@@ -716,18 +913,28 @@ async fn handle_ponder(
         .ensure_slot(SlotKey::Primary, "stockfish", None)
         .await?;
 
-    let multipv = 2.min(pos.legal_moves().len() as u16).max(1);
+    let multipv = 2.min(opp_legal.len() as u16).max(1);
+    let stream_state = Arc::new(StdMutex::new(MultiMovePonderStream {
+        by_depth: BTreeMap::new(),
+        last_evaluated_depth: 0,
+        last_emitted: None,
+        ever_approved: false,
+    }));
+    let stream_state_info = Arc::clone(&stream_state);
     let tx_info = tx.clone();
     let eid_info = engine_id.clone();
     let active_ponder = Arc::clone(&state.active_ponder_id);
+    let pos_info = pos.clone();
+    let clocks_info = clocks.clone();
+    let mode_info = premove_mode.clone();
 
     let outcome = run_managed_search(
         handle,
         fen,
         multipv,
         None,
-        "go movetime 600".into(),
-        Duration::from_millis(1800),
+        "go movetime 500".into(),
+        Duration::from_millis(1500),
         cancel_rx,
         move |info| {
             if active_ponder.load(Ordering::SeqCst) != request_id {
@@ -743,8 +950,85 @@ async fn handle_ponder(
                     score,
                     nps: info.nps,
                     time_ms: info.time_ms,
-                    pv: info.pv,
+                    pv: info.pv.clone(),
                 });
+
+                if !info.is_bound && !info.pv.is_empty() {
+                    if let Some(depth) = info.depth {
+                        let early_msg = {
+                            let mut guard = stream_state_info.lock().unwrap();
+                            guard
+                                .by_depth
+                                .entry(depth)
+                                .or_default()
+                                .insert(info.multipv, info);
+
+                            let mut out = None;
+                            if depth >= guard.last_evaluated_depth {
+                                if let Some(entry) = guard.by_depth.get(&depth) {
+                                    if entry.len() >= multipv as usize {
+                                        let mut iter = entry.values();
+                                        if let Some(pv1) = iter.next() {
+                                            if let Some(pv1_score) = pv1.score {
+                                                let min_depth =
+                                                    if matches!(pv1_score, Score::Mate(_)) {
+                                                        6
+                                                    } else {
+                                                        10
+                                                    };
+                                                if depth >= min_depth && pv1.pv.len() >= 2 {
+                                                    let opp_expected = &pv1.pv[0];
+                                                    let reply_move = &pv1.pv[1];
+                                                    let pv2_score =
+                                                        iter.next().and_then(|l| l.score);
+                                                    let verdict = evaluate_premove(
+                                                        &pos_info,
+                                                        opp_expected,
+                                                        reply_move,
+                                                        Some(pv1_score),
+                                                        pv2_score,
+                                                        clocks_info.as_ref(),
+                                                        &mode_info,
+                                                    );
+                                                    guard.last_evaluated_depth = depth;
+                                                    if verdict.approved || guard.ever_approved {
+                                                        let key = (
+                                                            verdict.reply_move.clone(),
+                                                            verdict.approved,
+                                                            verdict.reason.clone(),
+                                                        );
+                                                        if guard.last_emitted.as_ref() != Some(&key)
+                                                        {
+                                                            guard.last_emitted = Some(key);
+                                                            if verdict.approved {
+                                                                guard.ever_approved = true;
+                                                            }
+                                                            out = Some(
+                                                                ServerMessage::PremoveVerdict {
+                                                                    request_id,
+                                                                    opp_expected: verdict
+                                                                        .opp_expected,
+                                                                    reply_move: verdict.reply_move,
+                                                                    approved: verdict.approved,
+                                                                    reason: verdict.reason,
+                                                                    mode: mode_info.clone(),
+                                                                },
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            out
+                        };
+                        if let Some(msg) = early_msg {
+                            let _ = tx_info.try_send(msg);
+                        }
+                    }
+                }
             }
         },
     )
@@ -760,31 +1044,53 @@ async fn handle_ponder(
         let Some(pv1) = pvs.first() else {
             return Ok(());
         };
-        if pv1.pv.len() < 2 {
+        let Some(opp_expected) = pv1.pv.first() else {
             return Ok(());
-        }
-        let opp_expected = &pv1.pv[0];
-        let reply_move = &pv1.pv[1];
+        };
+        let reply_move = if let Some(reply) = pv1.pv.get(1) {
+            reply.clone()
+        } else {
+            let Ok(opp_move) = parse_uci_move(&pos, opp_expected) else {
+                return Ok(());
+            };
+            let mut after_opp = pos.clone();
+            after_opp.play_unchecked(opp_move);
+            let Some(reply) = find_immediate_mate_or_only_move(&after_opp) else {
+                return Ok(());
+            };
+            reply
+        };
         let pv2_score = pvs.get(1).map(|p| p.score);
         let verdict = evaluate_premove(
             &pos,
             opp_expected,
-            reply_move,
+            &reply_move,
             Some(pv1.score),
             pv2_score,
             clocks.as_ref(),
             &premove_mode,
         );
-        let _ = tx
-            .send(ServerMessage::PremoveVerdict {
-                request_id,
-                opp_expected: verdict.opp_expected,
-                reply_move: verdict.reply_move,
-                approved: verdict.approved,
-                reason: verdict.reason,
-                mode: premove_mode,
-            })
-            .await;
+        let key = (
+            verdict.reply_move.clone(),
+            verdict.approved,
+            verdict.reason.clone(),
+        );
+        let should_emit = {
+            let guard = stream_state.lock().unwrap();
+            guard.last_emitted.as_ref() != Some(&key)
+        };
+        if should_emit {
+            let _ = tx
+                .send(ServerMessage::PremoveVerdict {
+                    request_id,
+                    opp_expected: verdict.opp_expected,
+                    reply_move: verdict.reply_move,
+                    approved: verdict.approved,
+                    reason: verdict.reason,
+                    mode: premove_mode,
+                })
+                .await;
+        }
     }
 
     Ok(())

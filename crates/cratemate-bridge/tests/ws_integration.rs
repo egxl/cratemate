@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 
 use cratemate_bridge::config::BridgeConfig;
-use cratemate_bridge::protocol::{ClientMessage, ServerMessage, StrategySpec};
+use cratemate_bridge::protocol::{ClientMessage, PremoveMode, ServerMessage, StrategySpec};
 use cratemate_bridge::server::{build_router, is_origin_allowed, AppState};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
@@ -133,4 +133,62 @@ async fn enforces_auth_token_when_configured() {
     let frame2 = ws.next().await.unwrap().unwrap();
     let msg2: ServerMessage = serde_json::from_str(frame2.to_text().unwrap()).unwrap();
     assert!(matches!(msg2, ServerMessage::Ready { .. }));
+}
+
+#[tokio::test]
+async fn ponder_fast_path_approves_forced_reply_mate_without_engine() {
+    // Configure server with NO engines so any Stockfish invocation would fail.
+    let mut cfg = BridgeConfig::default();
+    cfg.engines.clear();
+    let app = build_router(AppState::new(cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let url = format!("ws://{addr}/ws");
+    let (mut ws, _) = connect_async(url).await.unwrap();
+
+    // Consume Ready
+    let first = ws.next().await.unwrap().unwrap();
+    let ready: ServerMessage = serde_json::from_str(first.to_text().unwrap()).unwrap();
+    assert!(matches!(ready, ServerMessage::Ready { .. }));
+
+    // Black King on h8 in check from Ra8: ONLY legal move is h8h7.
+    // After h8h7, White has immediate checkmate b1h1 (Rh1#).
+    let ponder = ClientMessage::Ponder {
+        request_id: 99,
+        tab_id: 1,
+        fen: "R6k/5K2/8/8/8/8/8/1R6 b - - 0 1".into(),
+        clocks: None,
+        premove_mode: PremoveMode::Safe,
+    };
+    ws.send(Message::Text(serde_json::to_string(&ponder).unwrap().into()))
+        .await
+        .unwrap();
+
+    let verdict_frame = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("fast-path ponder should respond immediately")
+        .unwrap()
+        .unwrap();
+    let msg: ServerMessage = serde_json::from_str(verdict_frame.to_text().unwrap()).unwrap();
+    match msg {
+        ServerMessage::PremoveVerdict {
+            request_id,
+            opp_expected,
+            reply_move,
+            approved,
+            reason,
+            ..
+        } => {
+            assert_eq!(request_id, 99);
+            assert_eq!(opp_expected, "h8h7");
+            assert_eq!(reply_move, "b1h1");
+            assert!(approved);
+            assert_eq!(reason, "forced_single_reply");
+        }
+        other => panic!("expected PremoveVerdict, got {other:?}"),
+    }
 }

@@ -90,6 +90,13 @@ impl EnginePool {
         let entry = self.resolve_entry(engine_id)?;
         let desired_threads = threads_override.unwrap_or(entry.threads).max(1);
 
+        // Cancel any in-flight search on this slot BEFORE locking `existing`,
+        // otherwise `existing.lock().await` deadlocks against `run_managed_search`.
+        let (cancel_tx, cancel_rx) = mpsc::channel(1);
+        if let Some(prev) = self.cancel_senders.lock().await.insert(slot.clone(), cancel_tx) {
+            let _ = prev.try_send(());
+        }
+
         let needs_respawn = match self.slots.get(&slot) {
             Some(existing) => {
                 let guard = existing.lock().await;
@@ -123,11 +130,6 @@ impl EnginePool {
                     process,
                 })),
             );
-        }
-
-        let (cancel_tx, cancel_rx) = mpsc::channel(1);
-        if let Some(prev) = self.cancel_senders.lock().await.insert(slot.clone(), cancel_tx) {
-            let _ = prev.send(()).await;
         }
 
         let handle = Arc::clone(self.slots.get(&slot).unwrap());
