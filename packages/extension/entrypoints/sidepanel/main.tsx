@@ -1,7 +1,7 @@
 import { render } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { DEFAULT_CONFIG } from '@cratemate/shared';
-import { App } from '../../src/ui/App';
+import { DEFAULT_CONFIG, type CratemateConfig } from '@cratemate/shared';
+import { App, CratemateBrand } from '../../src/ui/App';
 import type { SharedState, UiCommand } from '../../src/ui/messages';
 import '../../src/ui/styles.css';
 
@@ -35,6 +35,7 @@ type RuntimePort = ReturnType<typeof browser.runtime.connect>;
 
 function SidePanelApp() {
   const [state, setState] = useState<SharedState>(INITIAL_STATE);
+  const [loaded, setLoaded] = useState(false);
   const sendCommand = useRef<(cmd: UiCommand) => void>();
 
   useEffect(() => {
@@ -71,6 +72,7 @@ function SidePanelApp() {
           if (port === connectedPort && msg?.type === 'STATE_UPDATE') {
             delayMs = 300;
             setState(msg.state as SharedState);
+            setLoaded(true);
           }
         });
         connectedPort.onDisconnect.addListener(() => {
@@ -96,9 +98,51 @@ function SidePanelApp() {
     };
   }, []);
 
+  if (!loaded) return null;
+
+  const { uiMode, legitMode, hudVisible, hudCollapsed } = state.config;
+  const onCommand = (cmd: UiCommand) => sendCommand.current?.(cmd);
+  const update = (patch: Partial<CratemateConfig>) => onCommand({ type: 'UPDATE_CONFIG', patch });
+
   return (
     <div class="cm-root" style={{ height: '100%' }}>
-      <App state={state} variant="sidepanel" onCommand={(cmd) => sendCommand.current?.(cmd)} />
+      {uiMode === 'sidepanel' ? (
+        <App state={state} variant="sidepanel" onCommand={onCommand} />
+      ) : (
+        <div class="cm-panel sidepanel">
+          <div class="cm-header">
+            <CratemateBrand backend={state.backend} />
+          </div>
+          <div class="cm-body">
+            <div class="cm-group">
+              <div class="cm-group-title">Floating HUD</div>
+              <div class="cm-hint">
+                {legitMode
+                  ? 'Legit Mode is hiding the Floating HUD.'
+                  : 'Floating HUD mode is active on Chess.com.'}
+              </div>
+              <button type="button" class="cm-btn primary" onClick={() => update({ uiMode: 'sidepanel' })}>
+                Switch to Side Panel
+              </button>
+              {legitMode ? (
+                <button
+                  type="button"
+                  class="cm-btn"
+                  onClick={() => update({ legitMode: false, hudVisible: true, hudCollapsed: false })}
+                >
+                  Exit Legit &amp; Show HUD
+                </button>
+              ) : (
+                (!hudVisible || hudCollapsed) && (
+                  <button type="button" class="cm-btn" onClick={() => update({ hudVisible: true, hudCollapsed: false })}>
+                    Show Floating HUD
+                  </button>
+                )
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

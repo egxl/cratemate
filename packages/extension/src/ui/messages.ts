@@ -12,6 +12,12 @@ import type {
   TimeControlCategory,
 } from '@cratemate/shared';
 
+export function shouldShowHud(
+  config: Pick<CratemateConfig, 'uiMode' | 'hudVisible' | 'legitMode'>,
+): boolean {
+  return config.uiMode === 'hud' && config.hudVisible && !config.legitMode;
+}
+
 export type EngineBackend = 'rust' | 'wasm' | 'offline';
 
 export type BoardMode = 'playing' | 'analysis' | 'observing' | 'passive-observing' | (string & {});

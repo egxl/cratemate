@@ -8,6 +8,7 @@ import {
   encodeBridgeDetail,
   ISO_TO_MAIN_EVENT,
   MAIN_TO_ISO_EVENT,
+  shouldShowHud,
   type SharedState,
   type UiCommand,
 } from '../src/ui/messages';
@@ -156,6 +157,7 @@ export default defineContentScript({
           return;
         }
         if (matchesHotkey(e, hk.toggleHud)) {
+          if (latestState.config.uiMode !== 'hud') return;
           e.preventDefault();
           sendCommand({
             type: 'UPDATE_CONFIG',
@@ -208,13 +210,15 @@ export default defineContentScript({
             };
           }, []);
 
-          if (!s.config.hudVisible || s.config.legitMode) {
+          if (!shouldShowHud(s.config)) {
             return null;
           }
 
           return (
             <>
-              {s.config.evalBarEnabled && <EvalBar score={s.primaryScore} turn={s.turn} />}
+              {s.config.evalBarEnabled && !s.config.hudCollapsed && (
+                <EvalBar score={s.primaryScore} turn={s.turn} />
+              )}
               <App state={s} variant="hud" onCommand={sendCommand} />
             </>
           );

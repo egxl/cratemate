@@ -15,6 +15,10 @@
   line-height: 1.4;
 }
 
+.cm-root *, .cm-root *::before, .cm-root *::after {
+  box-sizing: border-box;
+}
+
 .cm-panel {
   background: var(--cm-bg);
   border: 1px solid var(--cm-border);
@@ -53,6 +57,7 @@
 
 .cm-header {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: space-between;
   padding: 9px 11px;
@@ -105,19 +110,31 @@
 
 .cm-tabs {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  align-items: stretch;
+  flex-shrink: 0;
   background: var(--cm-surface);
   border-bottom: 1px solid var(--cm-border);
 }
 
 .cm-tab {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  margin: 0;
   background: transparent;
   border: none;
+  border-top: 2px solid transparent;
   border-bottom: 2px solid transparent;
   color: var(--cm-muted);
-  padding: 7px 2px;
+  padding: 6px 2px;
+  font-family: inherit;
   font-size: 10.5px;
   font-weight: 600;
+  line-height: 1.2;
+  text-align: center;
+  white-space: nowrap;
   cursor: pointer;
 }
 .cm-tab.active {
@@ -294,6 +311,7 @@
 .cm-eval-label.bottom { bottom: 2px; color: #111827; }
 
 .cm-footer {
+  flex-shrink: 0;
   padding: 6px 10px;
   border-top: 1px solid var(--cm-border);
   background: var(--cm-surface);

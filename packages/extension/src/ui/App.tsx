@@ -8,8 +8,9 @@ import {
   type PremoveModeKind,
   type PuzzleTimeMode,
   type StrategyKind,
+  type UiMode,
 } from '@cratemate/shared';
-import type { SharedState, UiCommand } from './messages';
+import type { EngineBackend, SharedState, UiCommand } from './messages';
 
 type TabId = 'engines' | 'play' | 'visuals' | 'puzzles' | 'arena';
 
@@ -70,6 +71,19 @@ export function formatPremoveStatus(state: SharedState): string {
   }
 }
 
+export function CratemateBrand({ backend }: { backend: EngineBackend }) {
+  const backendLabel =
+    backend === 'rust' ? 'Rust Bridge' : backend === 'wasm' ? 'WASM Fallback' : 'Offline';
+
+  return (
+    <div class="cm-brand">
+      <span class={`cm-dot ${backend}`} />
+      <span>cratemate</span>
+      <span class={`cm-badge ${backend}`}>{backendLabel}</span>
+    </div>
+  );
+}
+
 export function App({ state, variant, onCommand }: Props) {
   const [tab, setTab] = useState<TabId>('engines');
   const cfg = state.config;
@@ -89,8 +103,6 @@ export function App({ state, variant, onCommand }: Props) {
     );
   }
 
-  const backendLabel =
-    state.backend === 'rust' ? 'Rust Bridge' : state.backend === 'wasm' ? 'WASM Fallback' : 'Offline';
   const recommendedProfile = TIME_CONTROL_PROFILES[state.timeControl];
   const isRecommendedDelay =
     cfg.autoMoveMinMs === recommendedProfile.autoMoveMinMs &&
@@ -109,11 +121,7 @@ export function App({ state, variant, onCommand }: Props) {
   return (
     <div class={`cm-panel ${variant}`}>
       <div class="cm-header">
-        <div class="cm-brand">
-          <span class={`cm-dot ${state.backend}`} />
-          <span>cratemate</span>
-          <span class={`cm-badge ${state.backend}`}>{backendLabel}</span>
-        </div>
+        <CratemateBrand backend={state.backend} />
         <div style={{ display: 'flex', gap: '4px' }}>
           <button
             class={`cm-icon-btn ${cfg.legitMode ? 'active' : 'danger'}`}
@@ -595,15 +603,46 @@ export function App({ state, variant, onCommand }: Props) {
         {tab === 'visuals' && (
           <>
             <div class="cm-group">
+              <div class="cm-group-title">Interface</div>
+              <div class="cm-row">
+                <label for="cm-ui-mode">UI Mode</label>
+                <select
+                  class="cm-select"
+                  id="cm-ui-mode"
+                  value={cfg.uiMode}
+                  onChange={(e) => {
+                    const uiMode = e.currentTarget.value as UiMode;
+                    if (uiMode === 'hud') {
+                      update({ uiMode, hudVisible: true, hudCollapsed: false });
+                    } else {
+                      update({ uiMode });
+                    }
+                  }}
+                >
+                  <option value="hud">Floating HUD (Chess.com)</option>
+                  <option value="sidepanel">Side Panel (Sidebar)</option>
+                </select>
+              </div>
+              <div class="cm-hint">
+                {cfg.uiMode === 'hud'
+                  ? 'Hides controls in the side panel. Open the side panel anytime to switch back.'
+                  : 'Hides the floating HUD and eval bar on Chess.com.'}
+              </div>
+            </div>
+            <div class="cm-group">
               <div class="cm-group-title">Board Overlays</div>
               <div class="cm-row">
                 <label>Docked Eval Bar</label>
                 <input
                   type="checkbox"
                   checked={cfg.evalBarEnabled}
+                  disabled={cfg.uiMode === 'sidepanel'}
                   onChange={(e) => update({ evalBarEnabled: (e.target as HTMLInputElement).checked })}
                 />
               </div>
+              {cfg.uiMode === 'sidepanel' && (
+                <div class="cm-hint">Eval bar displays in Floating HUD mode only.</div>
+              )}
               <div class="cm-row">
                 <label>Multi-PV Arrows</label>
                 <input
@@ -866,7 +905,7 @@ export function App({ state, variant, onCommand }: Props) {
       </div>
 
       <div class="cm-footer">
-        <span>HUD: Alt+K • Panic: Alt+Shift+P</span>
+        <span>{variant === 'sidepanel' ? 'Side Panel • Panic: Alt+Shift+P' : 'HUD: Alt+K • Panic: Alt+Shift+P'}</span>
         <span>v0.1.0</span>
       </div>
     </div>
