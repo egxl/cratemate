@@ -1,0 +1,24 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Node / pnpm / WXT
+node_modules/
+.output/
+.wxt/
+dist/
+coverage/
+
+# Local data / binaries
+.cratemate/
+*.exe
+*.bin
+*.rtbw
+*.rtbz
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
