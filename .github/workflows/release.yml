@@ -101,14 +101,13 @@ jobs:
             drawfish_comp: clang
             run_tests: true
           - label: macos-x64
-            os: macos-latest
+            os: macos-15-intel
             target: x86_64-apple-darwin
             archive_base: cratemate-macos-x64
             bin_ext: ""
             drawfish_arches: "x86-64-modern x86-64"
             drawfish_comp: clang
-            run_tests: false
-            cross_arch: x86_64
+            run_tests: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -156,12 +155,6 @@ jobs:
           set -euo pipefail
           git clone --depth 1 https://github.com/nmrugg/Drawfish.git drawfish-src
           BUILT=""
-          EXTRA_CXX="-Wno-register"
-          EXTRA_LD=""
-          if [[ -n "${{ matrix.cross_arch }}" ]]; then
-            EXTRA_CXX="${EXTRA_CXX} -arch ${{ matrix.cross_arch }}"
-            EXTRA_LD="-arch ${{ matrix.cross_arch }}"
-          fi
           if [[ "${{ matrix.label }}" == "macos-arm64" ]]; then
             # Drawfish's older Makefile emits "-arch any" for general-64 on Darwin; patch it to arm64.
             sed -i '' 's/-arch $(arch)/-arch arm64/g; s/-mmacosx-version-min=10\.9/-mmacosx-version-min=11.0/g' drawfish-src/src/Makefile
@@ -172,8 +165,7 @@ jobs:
             if make -C drawfish-src/src build \
               ARCH="${ARCH}" \
               COMP="${{ matrix.drawfish_comp }}" \
-              EXTRACXXFLAGS="${EXTRA_CXX}" \
-              EXTRALDFLAGS="${EXTRA_LD}"; then
+              EXTRACXXFLAGS="-Wno-register"; then
               if [[ -f drawfish-src/src/drawfish ]]; then
                 BUILT="drawfish-src/src/drawfish"
               elif [[ -f drawfish-src/src/stockfish ]]; then

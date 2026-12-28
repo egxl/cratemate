@@ -19,7 +19,7 @@ Get the latest files from the **[Releases page](https://github.com/egxl/cratemat
 | **Optional Local Bridge — macOS (Intel)** | `cratemate-macos-x64-*.zip` |
 | **Optional Local Bridge — macOS (Apple Silicon M1–M4)** | `cratemate-macos-arm64-*.zip` *(see note below if unavailable)* |
 
-> **Apple Silicon (`arm64`) note:** If `cratemate-macos-arm64-*.zip` is not yet attached to `v0.1.0` while GitHub's arm64 runner queue clears, you can use the extension's built-in Stockfish 19 engine immediately or run the Intel zip via Rosetta 2.
+> **Apple Silicon (`arm64`) note:** Download the `cratemate-macos-arm64-*.zip` archive for M1–M4 Macs. If an arm64 archive is unavailable, the browser extension still works with its built-in Stockfish 19 engine; the Intel archive can also run under Rosetta 2.
 
 ---
 

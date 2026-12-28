@@ -353,7 +353,7 @@ export default defineBackground(() => {
           JSON.stringify({
             type: 'hello',
             auth_token: config.bridgeAuthToken || undefined,
-            client_version: '0.1.0',
+            client_version: '0.2.0',
           } satisfies ClientMessage),
         );
       };
