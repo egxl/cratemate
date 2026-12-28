@@ -9,10 +9,18 @@ import {
   cancelQueuedPremove,
   computeHumanDelayMs,
   dispatchHumanizedMove,
+  dispatchPremove,
 } from '../src/chesscom/pointer-driver';
 import { PuzzleSolver } from '../src/chesscom/puzzles';
 import { computeThreats } from '../src/chesscom/threats';
-import { ISO_TO_MAIN_EVENT, MAIN_TO_ISO_EVENT, type SharedState } from '../src/ui/messages';
+import {
+  decodeBridgeDetail,
+  encodeBridgeDetail,
+  ISO_TO_MAIN_EVENT,
+  MAIN_TO_ISO_EVENT,
+  type BoardStatePayload,
+  type SharedState,
+} from '../src/ui/messages';
 
 export default defineContentScript({
   matches: ['https://www.chess.com/*'],
@@ -23,14 +31,30 @@ export default defineContentScript({
     let lastState: SharedState | null = null;
     let lastCalcStartMs = performance.now();
     let hasActivePremove = false;
+    let pendingPremove: Promise<boolean> | null = null;
+    let pendingMoveTimer: number | null = null;
+    let movingFen: string | null = null;
     let lastRecommendedFen: string | null = null;
+    let isOwner = true;
 
     const overlay = new BoardOverlay();
     const puzzleSolver = new PuzzleSolver();
     const autoQueue = new AutoQueue();
 
+    const cancelPendingMove = () => {
+      if (pendingMoveTimer === null) return;
+      window.clearTimeout(pendingMoveTimer);
+      pendingMoveTimer = null;
+    };
+
+    const clearPremove = () => {
+      pendingPremove = null;
+      if (hasActivePremove) cancelQueuedPremove();
+      hasActivePremove = false;
+    };
+
     const emitToIso = (detail: Record<string, unknown>) => {
-      window.dispatchEvent(new CustomEvent(MAIN_TO_ISO_EVENT, { detail }));
+      window.dispatchEvent(new CustomEvent(MAIN_TO_ISO_EVENT, { detail: encodeBridgeDetail(detail) }));
     };
 
     const renderCurrentOverlay = () => {
@@ -43,7 +67,10 @@ export default defineContentScript({
       }
 
       const snap = readBoardSnapshot(board);
-      if (!snap) return;
+      if (!snap || snap.boardMode === 'passive-observing' || !isOwner || lastState?.fen !== snap.fen) {
+        overlay.hide();
+        return;
+      }
 
       const overlayState: OverlayState = {
         flipped: snap.flipped,
@@ -74,13 +101,19 @@ export default defineContentScript({
     };
 
     installNetworkHook((puzzles) => {
-      if (config.legitMode || !config.puzzleMode) return;
-      puzzleSolver.enqueue(puzzles, config.puzzleApiMode, config.puzzleTimeMode);
-      emitToIso({ type: 'LOG', level: 'info', message: `Intercepted ${puzzles.length} puzzle(s)` });
+      if (config.puzzleMode && !config.legitMode) {
+        puzzleSolver.enqueue(puzzles, config.puzzleApiMode, config.puzzleTimeMode);
+        emitToIso({ type: 'LOG', level: 'info', message: `Intercepted ${puzzles.length} puzzle(s)` });
+      } else {
+        puzzleSolver.buffer(puzzles);
+      }
     });
 
     const watcher = new BoardWatcher((snap, prevFen) => {
+      cancelPendingMove();
+      lastRecommendedFen = null;
       lastCalcStartMs = performance.now();
+      pendingPremove = null;
       hasActivePremove = false;
       emitToIso({
         type: 'BOARD_STATE',
@@ -88,29 +121,33 @@ export default defineContentScript({
           fen: snap.fen,
           turn: snap.turn,
           playingAs: snap.playingAs,
+          boardMode: snap.boardMode,
           gameOver: snap.gameOver,
           clocks: snap.clocks,
           timeControl: snap.timeControl,
           prevFen,
           lastMoveUci: snap.lastMoveUci,
           plyCount: snap.plyCount,
-        },
+          legalMoveCount: snap.legalMoves.length,
+          historyUci: snap.historyUci,
+        } satisfies BoardStatePayload,
       });
       renderCurrentOverlay();
       autoQueue.tryRequeue(config.autoQueue && !config.legitMode, snap.gameOver);
       void puzzleSolver.tick(config.puzzleMode && !config.legitMode);
     });
 
-    const handleRecommendation = async (uciMove: string) => {
-      if (!uciMove || config.legitMode) return;
-      renderCurrentOverlay();
-      if (!config.autoMove || config.puzzleMode) return;
+    const canAutoMove = (snap: BoardStatePayload, targetFen?: string) =>
+      isOwner && config.autoMove && !config.legitMode && !config.puzzleMode &&
+      !snap.gameOver && snap.boardMode !== 'passive-observing' && snap.boardMode !== 'observing' &&
+      (targetFen === undefined || snap.fen === targetFen);
 
-      const board = getBoardElement();
-      const snap = readBoardSnapshot(board);
-      if (!snap || snap.gameOver) return;
-      if (lastRecommendedFen === snap.fen) return;
-      lastRecommendedFen = snap.fen;
+    const handleRecommendation = (uciMove: string, targetFen?: string) => {
+      if (!uciMove) return;
+      const snap = readBoardSnapshot(getBoardElement());
+      if (!snap || !canAutoMove(snap, targetFen)) return;
+      if (lastRecommendedFen === snap.fen || movingFen === snap.fen) return;
+      cancelPendingMove();
 
       const myClock = snap.turn === 'w' ? snap.clocks?.wtime_ms : snap.clocks?.btime_ms;
       const delayMs = computeHumanDelayMs(config, {
@@ -120,56 +157,96 @@ export default defineContentScript({
         elapsedCalcMs: performance.now() - lastCalcStartMs,
       });
 
-      const targetFen = snap.fen;
-      window.setTimeout(() => {
-        if (config.legitMode || !config.autoMove) return;
+      pendingMoveTimer = window.setTimeout(async () => {
+        pendingMoveTimer = null;
         const latest = readBoardSnapshot(getBoardElement());
-        if (!latest || latest.fen !== targetFen || latest.gameOver) return;
-        void dispatchHumanizedMove(uciMove, config.autoMoveMaxMs === 0);
+        if (!latest || !canAutoMove(latest, snap.fen)) return;
+        movingFen = snap.fen;
+        try {
+          if (await dispatchHumanizedMove(uciMove, config.autoMoveMaxMs === 0)) {
+            lastRecommendedFen = snap.fen;
+          }
+        } finally {
+          movingFen = null;
+        }
       }, delayMs);
     };
 
     window.addEventListener(ISO_TO_MAIN_EVENT, (ev: Event) => {
-      const detail = (ev as CustomEvent<any>).detail;
+      const detail = decodeBridgeDetail<any>(ev);
       if (!detail) return;
 
       switch (detail.type) {
+        case 'UI_READY': {
+          watcher.forceEmit();
+          renderCurrentOverlay();
+          break;
+        }
         case 'STATE_UPDATE': {
+          const prevAutoMove = config.autoMove;
+          const prevPuzzleMode = config.puzzleMode;
+          const analysisCleared = lastState?.primaryMove && !detail.state.primaryMove;
           lastState = detail.state as SharedState;
           config = lastState.config;
+          isOwner = detail.isOwner !== false;
+          if (analysisCleared || !isOwner || config.legitMode || !config.autoMove || config.puzzleMode) {
+            cancelPendingMove();
+          }
+          if (!isOwner || config.legitMode || config.premoveMode === 'off') clearPremove();
           if (config.legitMode) {
             overlay.hide();
           } else {
             renderCurrentOverlay();
+            if (!prevAutoMove && config.autoMove) {
+              lastRecommendedFen = null;
+              if (lastState.primaryMove && lastState.fen) {
+                handleRecommendation(lastState.primaryMove, lastState.fen);
+              }
+            }
+            if (!prevPuzzleMode && config.puzzleMode) void puzzleSolver.tick(true);
           }
           break;
         }
         case 'RECOMMENDATION': {
-          void handleRecommendation(String(detail.uciMove ?? ''));
+          handleRecommendation(String(detail.uciMove ?? ''), detail.fen);
           break;
         }
         case 'LOCAL_STRATEGY': {
           const snap = readBoardSnapshot(getBoardElement());
-          if (!snap) return;
+          if (!snap || (detail.fen !== undefined && detail.fen !== snap.fen)) return;
           const mv =
             detail.kind === 'cccp'
               ? pickLocalCccp(snap.legalMoves)
               : pickLocalRandom(snap.legalMoves);
           if (mv) {
             emitToIso({ type: 'LOG', level: 'info', message: `[local/${detail.kind}] ${mv}` });
-            void handleRecommendation(mv);
+            handleRecommendation(mv, snap.fen);
           }
           break;
         }
         case 'PREMOVE_VERDICT': {
           renderCurrentOverlay();
-          if (config.legitMode || config.premoveMode === 'off') return;
+          if (!isOwner || config.legitMode || config.premoveMode === 'off') return;
+          const snap = readBoardSnapshot(getBoardElement());
+          if (!snap || snap.gameOver || snap.boardMode !== 'playing') return;
+          if (detail.fen !== undefined && detail.fen !== snap.fen) return;
+          if (snap.playingAs && snap.turn === snap.playingAs) return;
           if (detail.approved && detail.replyMove) {
-            hasActivePremove = true;
-            void dispatchHumanizedMove(String(detail.replyMove), true);
-          } else if (!detail.approved && hasActivePremove) {
-            cancelQueuedPremove();
-            hasActivePremove = false;
+            const dispatch = dispatchPremove(String(detail.replyMove), snap.fen);
+            pendingPremove = dispatch;
+            void dispatch.then((queued) => {
+              if (pendingPremove !== dispatch) {
+                // Panic or a denial may arrive while the pointer is still moving.
+                if (queued && !pendingPremove && !hasActivePremove && getBoardElement()?.game?.getFEN() === snap.fen) {
+                  cancelQueuedPremove();
+                }
+                return;
+              }
+              pendingPremove = null;
+              hasActivePremove = queued;
+            });
+          } else if (!detail.approved) {
+            clearPremove();
           }
           break;
         }
@@ -181,11 +258,9 @@ export default defineContentScript({
         case 'PANIC_CLEAR': {
           overlay.clear();
           if (detail.type === 'PANIC_CLEAR') {
+            cancelPendingMove();
+            clearPremove();
             overlay.hide();
-            if (hasActivePremove) {
-              cancelQueuedPremove();
-              hasActivePremove = false;
-            }
           }
           break;
         }

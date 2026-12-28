@@ -4,6 +4,8 @@ import { DEFAULT_CONFIG } from '@cratemate/shared';
 import { App } from '../src/ui/App';
 import { EvalBar } from '../src/ui/EvalBar';
 import {
+  decodeBridgeDetail,
+  encodeBridgeDetail,
   ISO_TO_MAIN_EVENT,
   MAIN_TO_ISO_EVENT,
   type SharedState,
@@ -59,37 +61,93 @@ export default defineContentScript({
   matches: ['https://www.chess.com/*'],
   runAt: 'document_idle',
   async main(ctx) {
-    const port = browser.runtime.connect({ name: 'cratemate-tab' });
+    let port: ReturnType<typeof browser.runtime.connect> | null = null;
+    let retry: number | null = null;
+    let delayMs = 300;
+    let pendingPanic = false;
     let latestState: SharedState = INITIAL_STATE;
     const listeners = new Set<(s: SharedState) => void>();
 
     const relayToMain = (detail: Record<string, unknown>) => {
-      window.dispatchEvent(new CustomEvent(ISO_TO_MAIN_EVENT, { detail }));
+      window.dispatchEvent(new CustomEvent(ISO_TO_MAIN_EVENT, { detail: encodeBridgeDetail(detail) }));
     };
+
+    function scheduleReconnect() {
+      if (ctx.isInvalid || retry !== null) return;
+      retry = ctx.setTimeout(() => {
+        retry = null;
+        connect();
+      }, delayMs);
+      delayMs = Math.min(delayMs * 2, 3000);
+    }
+
+    function disconnect() {
+      const stale = port;
+      port = null;
+      try {
+        stale?.disconnect();
+      } catch {
+        // The extension context may already have been invalidated.
+      }
+    }
+
+    function postMessage(message: unknown): boolean {
+      if (!port) return false;
+      try {
+        port.postMessage(message);
+        return true;
+      } catch {
+        disconnect();
+        scheduleReconnect();
+        return false;
+      }
+    }
 
     const sendCommand = (cmd: UiCommand) => {
-      port.postMessage(cmd);
+      if (!postMessage(cmd) && cmd.type === 'PANIC') pendingPanic = true;
     };
 
-    port.onMessage.addListener((msg: any) => {
-      if (msg?.type === 'STATE_UPDATE') {
-        latestState = msg.state as SharedState;
-        for (const fn of listeners) fn(latestState);
-        relayToMain(msg);
-      } else {
-        relayToMain(msg);
+    function connect() {
+      if (ctx.isInvalid) return;
+      try {
+        const connected = browser.runtime.connect({ name: 'cratemate-tab' });
+        port = connected;
+        connected.onDisconnect.addListener(() => {
+          if (port !== connected) return;
+          port = null;
+          scheduleReconnect();
+        });
+        connected.onMessage.addListener((msg: any) => {
+          if (port !== connected) return;
+          if (msg?.type === 'STATE_UPDATE') {
+            delayMs = 300;
+            latestState = msg.state as SharedState;
+            for (const fn of listeners) fn(latestState);
+          }
+          relayToMain(msg);
+        });
+      } catch {
+        disconnect();
+        scheduleReconnect();
+        return;
       }
-    });
+      if (pendingPanic) pendingPanic = !postMessage({ type: 'PANIC' });
+      relayToMain({ type: 'UI_READY' });
+    }
 
-    window.addEventListener(MAIN_TO_ISO_EVENT, (ev: Event) => {
-      const detail = (ev as CustomEvent<any>).detail;
-      if (detail) port.postMessage(detail);
+    ctx.addEventListener(window, MAIN_TO_ISO_EVENT, (ev: Event) => {
+      const detail = decodeBridgeDetail(ev);
+      if (detail) postMessage(detail);
     });
+    ctx.onInvalidated(disconnect);
+    connect();
 
     // Global hotkeys (zero collisions; Panic works even inside inputs).
-    window.addEventListener(
+    ctx.addEventListener(
+      window,
       'keydown',
       (e) => {
+        if (!(e instanceof KeyboardEvent)) return;
         const hk = latestState.config.hotkeys;
         if (matchesHotkey(e, hk.panic)) {
           e.preventDefault();

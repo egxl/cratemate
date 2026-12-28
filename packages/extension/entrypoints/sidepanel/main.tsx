@@ -1,5 +1,5 @@
 import { render } from 'preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { DEFAULT_CONFIG } from '@cratemate/shared';
 import { App } from '../../src/ui/App';
 import type { SharedState, UiCommand } from '../../src/ui/messages';
@@ -35,25 +35,70 @@ type RuntimePort = ReturnType<typeof browser.runtime.connect>;
 
 function SidePanelApp() {
   const [state, setState] = useState<SharedState>(INITIAL_STATE);
-  const [port, setPort] = useState<RuntimePort | null>(null);
+  const sendCommand = useRef<(cmd: UiCommand) => void>();
 
   useEffect(() => {
-    const p = browser.runtime.connect({ name: 'cratemate-sidepanel' });
-    setPort(p);
-    p.onMessage.addListener((msg: any) => {
-      if (msg?.type === 'STATE_UPDATE') setState(msg.state as SharedState);
-    });
-    p.postMessage({ type: 'GET_STATE' } satisfies UiCommand);
-    return () => p.disconnect();
-  }, []);
+    let port: RuntimePort | null = null;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let delayMs = 300;
+    let mounted = true;
 
-  const onCommand = (cmd: UiCommand) => {
-    port?.postMessage(cmd);
-  };
+    function scheduleReconnect() {
+      if (!mounted || retry !== undefined) return;
+      retry = setTimeout(() => {
+        retry = undefined;
+        connect();
+      }, delayMs);
+      delayMs = Math.min(delayMs * 2, 3000);
+    }
+
+    function postCommand(cmd: UiCommand) {
+      try {
+        port?.postMessage(cmd);
+      } catch {
+        const stalePort = port;
+        port = null;
+        stalePort?.disconnect();
+        scheduleReconnect();
+      }
+    }
+
+    function connect() {
+      try {
+        const connectedPort = browser.runtime.connect({ name: 'cratemate-sidepanel' });
+        port = connectedPort;
+        connectedPort.onMessage.addListener((msg: any) => {
+          if (port === connectedPort && msg?.type === 'STATE_UPDATE') {
+            delayMs = 300;
+            setState(msg.state as SharedState);
+          }
+        });
+        connectedPort.onDisconnect.addListener(() => {
+          if (port !== connectedPort) return;
+          port = null;
+          scheduleReconnect();
+        });
+        postCommand({ type: 'GET_STATE' });
+      } catch {
+        scheduleReconnect();
+      }
+    }
+
+    sendCommand.current = postCommand;
+    connect();
+    return () => {
+      mounted = false;
+      sendCommand.current = undefined;
+      clearTimeout(retry);
+      const connectedPort = port;
+      port = null;
+      connectedPort?.disconnect();
+    };
+  }, []);
 
   return (
     <div class="cm-root" style={{ height: '100%' }}>
-      <App state={state} variant="sidepanel" onCommand={onCommand} />
+      <App state={state} variant="sidepanel" onCommand={(cmd) => sendCommand.current?.(cmd)} />
     </div>
   );
 }

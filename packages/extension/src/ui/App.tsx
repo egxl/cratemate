@@ -1,6 +1,8 @@
 import { useState } from 'preact/hooks';
 import {
+  TIME_CONTROL_PROFILES,
   formatScore,
+  type BackendPreference,
   type CratemateConfig,
   type PlayingAs,
   type PremoveModeKind,
@@ -17,17 +19,56 @@ interface Props {
   onCommand: (cmd: UiCommand) => void;
 }
 
+const DRAWFISH_LABEL = 'Drawfish (Stalemate=Win)';
+
 const STRATEGY_OPTIONS: Array<{ value: StrategyKind; label: string }> = [
   { value: 'best', label: 'Best (Full Strength)' },
   { value: 'elo_capped', label: 'Elo-Capped (UCI_Elo)' },
-  { value: 'drawfish', label: 'Drawfish (Stalemate=Win)' },
   { value: 'worstfish', label: 'WorstFish (MultiPV Worst)' },
-  { value: 'worst_drawfish', label: 'Worst-Drawfish Combo' },
   { value: 'equalizer', label: 'Equalizer (~0.00)' },
   { value: 'humanized_top_n', label: 'Humanized Top-N' },
   { value: 'cccp', label: 'CCCP (Tom7)' },
   { value: 'random', label: 'Random Legal' },
 ];
+
+export function formatPremoveStatus(state: SharedState): string {
+  switch (state.premoveReason) {
+    case 'forced_single_reply':
+      return 'approved — forced reply';
+    case 'safe_unique_legality':
+      return 'approved — unique legal reply';
+    case 'safe_unique_or_mate':
+      return 'approved — unique or checkmate';
+    case 'aggressive_gap_met':
+    case 'aggressive_always':
+      return 'approved — ponder gap met';
+    case 'ambiguous_premove_branch':
+      return 'denied — multiple opponent replies keep move legal';
+    case 'aggressive_gap_too_small':
+      return 'denied — PV gap below threshold';
+    case 'bridge_required':
+      return 'inactive — requires Rust bridge';
+    case 'playing_as_both':
+      return 'inactive — set Playing As ≠ Both';
+    case 'live_board_only':
+      return 'inactive — live playing board only';
+    case 'legit_mode':
+      return 'inactive — legit mode active';
+    case 'waiting_opponent_turn':
+      return 'ready — waiting for opponent turn';
+    case 'pondering':
+      return 'pondering opponent reply...';
+    case 'pondering_untimed_safe':
+      return 'pondering (untimed: Low-Time stays Safe)';
+    case 'preview':
+      return 'preview (evaluating safety...)';
+    default:
+      if (state.premoveReason) return state.premoveReason;
+      if (state.premoveApproved) return 'approved';
+      if (state.ponderReply) return 'preview (evaluating safety...)';
+      return 'waiting for game';
+  }
+}
 
 export function App({ state, variant, onCommand }: Props) {
   const [tab, setTab] = useState<TabId>('engines');
@@ -50,6 +91,20 @@ export function App({ state, variant, onCommand }: Props) {
 
   const backendLabel =
     state.backend === 'rust' ? 'Rust Bridge' : state.backend === 'wasm' ? 'WASM Fallback' : 'Offline';
+  const recommendedProfile = TIME_CONTROL_PROFILES[state.timeControl];
+  const isRecommendedDelay =
+    cfg.autoMoveMinMs === recommendedProfile.autoMoveMinMs &&
+    cfg.autoMoveMaxMs === recommendedProfile.autoMoveMaxMs;
+  const premoveStatus = formatPremoveStatus(state);
+  const premoveStatusColor = state.premoveApproved
+    ? '#86efac'
+    : state.premoveReason === null ||
+        state.premoveReason === 'waiting_opponent_turn' ||
+        state.premoveReason === 'pondering' ||
+        state.premoveReason === 'pondering_untimed_safe' ||
+        state.premoveReason === 'preview'
+      ? '#98a2b3'
+      : '#fcd34d';
 
   return (
     <div class={`cm-panel ${variant}`}>
@@ -129,6 +184,22 @@ export function App({ state, variant, onCommand }: Props) {
             <div class="cm-group">
               <div class="cm-group-title">Primary Engine & Strategy</div>
               <div class="cm-row">
+                <label>Backend</label>
+                <select
+                  class="cm-select"
+                  value={cfg.backendPreference ?? 'auto'}
+                  onChange={(e) =>
+                    update({
+                      backendPreference: (e.target as HTMLSelectElement).value as BackendPreference,
+                    })
+                  }
+                >
+                  <option value="auto">Auto (Rust → WASM)</option>
+                  <option value="rust">Rust Bridge Only</option>
+                  <option value="wasm">WASM Fallback (Forced)</option>
+                </select>
+              </div>
+              <div class="cm-row">
                 <label>Engine</label>
                 <select
                   class="cm-select"
@@ -143,7 +214,8 @@ export function App({ state, variant, onCommand }: Props) {
                       ]
                   ).map((eng) => (
                     <option key={eng.id} value={eng.id}>
-                      {eng.name} {eng.exists ? '' : '(missing)'}
+                      {eng.id === 'drawfish' ? DRAWFISH_LABEL : eng.name}
+                      {eng.exists ? '' : ' (missing)'}
                     </option>
                   ))}
                 </select>
@@ -227,7 +299,7 @@ export function App({ state, variant, onCommand }: Props) {
                 </>
               )}
 
-              {(cfg.strategy === 'worstfish' || cfg.strategy === 'worst_drawfish') && (
+              {cfg.strategy === 'worstfish' && (
                 <div class="cm-row">
                   <label>ms / legal move</label>
                   <input
@@ -254,7 +326,10 @@ export function App({ state, variant, onCommand }: Props) {
                   }
                 />
               </div>
-              <div class="cm-row">
+              <div
+                class="cm-row"
+                title="Query local Polyglot (.bin) opening book via Rust bridge before searching."
+              >
                 <label>Polyglot Book {state.hasBook ? '(loaded)' : '(none)'}</label>
                 <input
                   type="checkbox"
@@ -262,7 +337,10 @@ export function App({ state, variant, onCommand }: Props) {
                   onChange={(e) => update({ useBook: (e.target as HTMLInputElement).checked })}
                 />
               </div>
-              <div class="cm-row">
+              <div
+                class="cm-row"
+                title="Probe local Syzygy endgame tablebases (WDL/DTZ) via Rust bridge for exact endgame moves."
+              >
                 <label>Syzygy TB {state.hasSyzygy ? '(loaded)' : '(none)'}</label>
                 <input
                   type="checkbox"
@@ -270,6 +348,13 @@ export function App({ state, variant, onCommand }: Props) {
                   onChange={(e) => update({ useSyzygy: (e.target as HTMLInputElement).checked })}
                 />
               </div>
+              {(!state.hasBook || !state.hasSyzygy) && (
+                <div class="cm-hint">
+                  {state.backend !== 'rust'
+                    ? 'Book & Syzygy require Rust Bridge (unavailable in WASM).'
+                    : 'Run "cratemate setup --if-missing" and restart bridge, or set paths in engines.toml.'}
+                </div>
+              )}
               <div class="cm-row">
                 <label>WASM Fallback</label>
                 <input
@@ -364,7 +449,24 @@ export function App({ state, variant, onCommand }: Props) {
                   onChange={(e) => update({ autoMoveMaxMs: Number((e.target as HTMLInputElement).value) })}
                 />
               </div>
-              <div class="cm-row">
+              <button
+                class="cm-btn subtle"
+                disabled={isRecommendedDelay}
+                title="Sets balanced human-like Min/Max delay defaults for the active time control."
+                onClick={() =>
+                  update({
+                    autoMoveMinMs: recommendedProfile.autoMoveMinMs,
+                    autoMoveMaxMs: recommendedProfile.autoMoveMaxMs,
+                  })
+                }
+              >
+                Reset Recommended ({recommendedProfile.label}: {recommendedProfile.autoMoveMinMs}–
+                {recommendedProfile.autoMoveMaxMs}ms)
+              </button>
+              <div
+                class="cm-row"
+                title="Reduces search movetime and automove delay during the first 12 plies (6 full moves)."
+              >
                 <label>Opening Speedup</label>
                 <input
                   type="checkbox"
@@ -374,7 +476,11 @@ export function App({ state, variant, onCommand }: Props) {
                   }
                 />
               </div>
-              <div class="cm-row">
+              <div class="cm-hint">Faster search &amp; delay for first 12 plies (6 full moves).</div>
+              <div
+                class="cm-row"
+                title="Scales automove delay and search time by legal move count: forced positions move faster, complex positions take slightly longer."
+              >
                 <label>Complexity Scaling</label>
                 <input
                   type="checkbox"
@@ -384,6 +490,7 @@ export function App({ state, variant, onCommand }: Props) {
                   }
                 />
               </div>
+              <div class="cm-hint">≤3 legal moves: 0.45× faster; &gt;35 moves: 1.2× slower.</div>
             </div>
 
             <div class="cm-group">
@@ -443,9 +550,20 @@ export function App({ state, variant, onCommand }: Props) {
                   />
                 </div>
               )}
-              {state.ponderReply && (
-                <div style={{ fontSize: '11px', color: state.premoveApproved ? '#86efac' : '#98a2b3' }}>
-                  Ponder: <b>{state.ponderReply}</b> ({state.premoveApproved ? 'approved' : state.premoveReason || 'preview'})
+              {(cfg.premoveMode !== 'off' || (cfg.ponderPreview && state.ponderReply)) && (
+                <div style={{ fontSize: '11px', color: premoveStatusColor }}>
+                  {state.ponderReply ? (
+                    <>
+                      Premove: <b>{state.ponderReply}</b> ({premoveStatus})
+                    </>
+                  ) : (
+                    <>Premove: {premoveStatus}</>
+                  )}
+                </div>
+              )}
+              {cfg.premoveMode !== 'off' && (
+                <div class="cm-hint">
+                  Ensure Chess.com Live Settings → &quot;Enable Premoves&quot; is on.
                 </div>
               )}
             </div>
@@ -680,7 +798,10 @@ export function App({ state, variant, onCommand }: Props) {
                   onChange={(e) => update({ arenaEngineId: (e.target as HTMLSelectElement).value })}
                 >
                   <option value="stockfish">Stockfish</option>
-                  <option value="drawfish">Drawfish</option>
+                  <option value="drawfish">
+                    {DRAWFISH_LABEL}
+                    {state.engines.find((eng) => eng.id === 'drawfish')?.exists === false ? ' (missing)' : ''}
+                  </option>
                   {state.engines
                     .filter((e) => e.id !== 'stockfish' && e.id !== 'drawfish')
                     .map((eng) => (

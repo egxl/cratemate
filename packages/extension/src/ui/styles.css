@@ -204,6 +204,27 @@
   border-color: rgba(239, 68, 68, 0.45);
   color: #fecaca;
 }
+.cm-btn.subtle {
+  padding: 4px 8px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--cm-muted);
+}
+.cm-btn.subtle:hover:not(:disabled) {
+  color: var(--cm-text);
+  background: #303746;
+}
+.cm-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.cm-hint {
+  font-size: 10.5px;
+  color: var(--cm-muted);
+  line-height: 1.35;
+  margin-top: -2px;
+}
 
 .cm-pv {
   display: flex;
