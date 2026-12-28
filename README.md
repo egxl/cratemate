@@ -59,14 +59,14 @@ Both browser downloads include a built-in **offline Stockfish 19 (WASM)** engine
 
 ## Part 2: Upgrade to Full Strength (Optional Local Bridge)
 
-Install the local bridge if you want faster multi-threaded native **Stockfish**, prebuilt **Drawfish** (stalemate-focused engine), full **WorstFish**, **Polyglot** opening books, or **Syzygy** endgame tablebases. No terminal commands, Rust, Git, or compiler required.
+Install the local bridge for native **Stockfish**, **Drawfish** (stalemate-focused), **WorstFish**, and the three selectable **Maia-3** models (5M, 23M, 79M), plus a **Polyglot** opening book and **Syzygy** endgame tablebases. The packaged bridge runs without a compiler. Maia-3 setup also needs Git and either uv or Python.
 
 ### Windows (64-bit)
 1. Download **`cratemate-windows-x64-*.zip`** from the [Releases page](https://github.com/egxl/cratemate/releases/latest).
 2. **Extract All...** into a folder (for example, `Documents\Cratemate`).
 3. Double-click **`Start Cratemate.bat`**.
    - If Windows SmartScreen says *"Windows protected your PC"*, click **More info** -> **Run anyway** (this happens because the binary is not code-signed yet).
-4. On the **first launch**, wait 10–30 seconds while it automatically installs the bundled **Drawfish** engine, downloads the latest official **Stockfish**, and creates your config file.
+4. On the **first launch**, setup automatically installs the bundled **Drawfish** engine, downloads official **Stockfish**, installs **Maia-3** and its 5M, 23M, and 79M models from [CSSLab/maia3](https://github.com/CSSLab/maia3) in an isolated Python environment, downloads a Polyglot opening book and 3–4-piece Syzygy tables, and creates or updates your config. This can take several minutes and requires an internet connection. Setup prefers `uv` with Python 3.12 when available.
 5. Keep that window open while playing on Chess.com. Close it (or press `Ctrl+C`) when you're done.
 
 ### macOS
@@ -78,13 +78,13 @@ Install the local bridge if you want faster multi-threaded native **Stockfish**,
      xattr -dr com.apple.quarantine /path/to/cratemate-macos-*
      ```
      (Drag the extracted folder into Terminal after `com.apple.quarantine ` to fill in the path automatically.)
-4. Keep the Terminal window open while playing on Chess.com.
+4. Keep the Terminal window open while playing on Chess.com. Maia-3 setup needs Python 3.12; `uv` is used when available. Setup also downloads a Polyglot opening book and 3–4-piece Syzygy tables. Run `cratemate setup --skip-maia3` to omit Maia-3, or add `--syzygy-5` to include the larger 5-piece tables.
 
 ### Linux (64-bit)
 1. Download **`cratemate-linux-x64-*.zip`** from the [Releases page](https://github.com/egxl/cratemate/releases/latest).
 2. Extract it to a folder.
 3. Run `./start-cratemate.sh` (or run `chmod +x start-cratemate.sh cratemate drawfish && ./start-cratemate.sh` if your unzip tool did not preserve execute permissions).
-4. Keep the terminal open while playing on Chess.com.
+4. Keep the terminal open while playing on Chess.com. Setup installs Maia-3 with Python 3.12 (`uv` is preferred when available) and downloads a Polyglot book plus 3–4-piece Syzygy tables. Run `./cratemate setup --skip-maia3` to omit Maia-3, or add `--syzygy-5` for the larger 5-piece tables.
 
 ---
 
@@ -95,6 +95,8 @@ Install the local bridge if you want faster multi-threaded native **Stockfish**,
 3. Check the connection badge:
    - **Bridge connected:** using native engines on `ws://127.0.0.1:27182/ws`.
    - **WASM fallback:** automatically using the built-in browser Stockfish 19 engine.
+
+The **Engine Resources** section in the extension lets you adjust native CPU threads, hash memory, and a search time cap while the bridge is connected. It also exposes WASM hash and search caps when supported. Clear an override or use **Reset native** / **Reset WASM** to return to automatic defaults.
 
 ### Keyboard Shortcuts
 | Shortcut | Action |

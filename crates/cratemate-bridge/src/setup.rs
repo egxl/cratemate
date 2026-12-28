@@ -30,6 +30,8 @@ const DEFAULT_BOOK_URLS: &[&str] = &[
 const SYZYGY_WDL_URL: &str = "https://tablebase.lichess.ovh/tables/standard/3-4-5-wdl/";
 const SYZYGY_DTZ_URL: &str = "https://tablebase.lichess.ovh/tables/standard/3-4-5-dtz/";
 const SYZYGY_DOWNLOAD_CONCURRENCY: usize = 6;
+const MAIA3_PACKAGE: &str =
+    "maia3 @ git+https://github.com/CSSLab/maia3.git@1e13597c42d4858b7cfd7cfdae01e297263364b2";
 const MAIA3_MODELS: &[&str] = &["maia3-5m", "maia3-23m", "maia3-79m"];
 
 #[derive(Debug, Clone, Default)]
@@ -685,9 +687,6 @@ pub fn install_maia3(force: bool) -> Result<Vec<PathBuf>> {
         let mut command = if use_uv {
             let mut uv = Command::new("uv");
             uv.args(["venv", "--python", "3.12"]);
-            if force {
-                uv.arg("--clear");
-            }
             uv
         } else if cfg!(windows) {
             let mut py = Command::new("py");
@@ -698,6 +697,9 @@ pub fn install_maia3(force: bool) -> Result<Vec<PathBuf>> {
             python3.args(["-m", "venv"]);
             python3
         };
+        if force {
+            command.arg("--clear");
+        }
         if let Some(parent) = venv_dir.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -727,10 +729,7 @@ pub fn install_maia3(force: bool) -> Result<Vec<PathBuf>> {
     run_maia3_step(&mut torch, "install PyTorch for Maia-3")?;
 
     let mut maia3 = pip_install();
-    maia3.arg("git+https://github.com/CSSLab/maia3.git");
-    if force {
-        maia3.arg("--upgrade");
-    }
+    maia3.arg(MAIA3_PACKAGE);
     run_maia3_step(&mut maia3, "install the Maia-3 package")?;
 
     let mut cache = Command::new(maia3_venv_executable(&venv_dir, "maia3-cache"));

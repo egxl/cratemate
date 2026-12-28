@@ -296,6 +296,6 @@ jobs:
             - **macOS (Intel):** `cratemate-macos-x64-*.zip` — unzip, right-click `Start Cratemate.command` → **Open**.
             - **Linux (x64):** `cratemate-linux-x64-*.zip` — unzip and run `./start-cratemate.sh`.
 
-            On first launch, the bridge installs the bundled Drawfish engine and automatically downloads the latest official Stockfish release.
+            On first launch, the bridge installs Drawfish and downloads Stockfish. It also tries to install Maia-3, PyTorch and three models using Git and either uv or Python. This can take several minutes. The other engines can run if Maia-3 setup fails.
 
             Full step-by-step instructions: https://github.com/egxl/cratemate#readme

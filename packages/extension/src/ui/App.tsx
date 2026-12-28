@@ -934,7 +934,7 @@ export function App({ state, variant, onCommand, onHudDragStart, onResetHudPosit
 
       <div class="cm-footer">
         <span>{variant === 'sidepanel' ? 'Side Panel • Panic: Alt+Shift+P' : 'HUD: Alt+K • Panic: Alt+Shift+P'}</span>
-        <span>v0.2.0</span>
+        <span>v0.3.0</span>
       </div>
     </div>
   );
