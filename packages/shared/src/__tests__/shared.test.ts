@@ -1,5 +1,38 @@
 import { describe, expect, it } from 'vitest';
-import { decodeTCN, detectTimeControl, formatScore, scoreToEvalBarPercent, squareEnumToAlgebraic } from '../index';
+import {
+  DEFAULT_CONFIG,
+  TIME_CONTROL_PROFILES,
+  decodeTCN,
+  detectTimeControl,
+  formatScore,
+  normalizeConfig,
+  scoreToEvalBarPercent,
+  squareEnumToAlgebraic,
+} from '../index';
+
+describe('config normalization', () => {
+  it('defaults the arena to Drawfish with the best strategy', () => {
+    expect(DEFAULT_CONFIG.arenaEngineId).toBe('drawfish');
+    expect(DEFAULT_CONFIG.arenaStrategy).toBe('best');
+    expect(normalizeConfig({})).toEqual(DEFAULT_CONFIG);
+  });
+
+  it.each([
+    ['drawfish', 'best'],
+    ['worst_drawfish', 'worstfish'],
+  ] as const)('migrates legacy primary strategy %s to %s', (legacy, strategy) => {
+    expect(normalizeConfig({ primaryEngineId: 'stockfish', strategy: legacy, arenaStrategy: 'equalizer' }))
+      .toEqual({ ...DEFAULT_CONFIG, primaryEngineId: 'drawfish', strategy, arenaStrategy: 'equalizer' });
+  });
+
+  it.each([
+    ['drawfish', 'best'],
+    ['worst_drawfish', 'worstfish'],
+  ] as const)('migrates legacy arena strategy %s to %s', (legacy, arenaStrategy) => {
+    expect(normalizeConfig({ arenaEngineId: 'stockfish', arenaStrategy: legacy, strategy: 'elo_capped' }))
+      .toEqual({ ...DEFAULT_CONFIG, arenaEngineId: 'drawfish', arenaStrategy, strategy: 'elo_capped' });
+  });
+});
 
 describe('tcn decoder', () => {
   it('decodes standard Chess.com opening moves (e2e4 = mC)', () => {
@@ -21,6 +54,16 @@ describe('time control detection', () => {
     expect(detectTimeControl('/game/live/1', 180_000, 2_000)).toBe('blitz');
     expect(detectTimeControl('/game/live/1', 600_000, 0)).toBe('rapid');
     expect(detectTimeControl('/game/daily/1', 86_400_000, 0)).toBe('daily');
+  });
+
+  it('uses balanced recommended autoMove delay presets and defaults', () => {
+    expect(TIME_CONTROL_PROFILES.bullet).toMatchObject({ autoMoveMinMs: 180, autoMoveMaxMs: 700 });
+    expect(TIME_CONTROL_PROFILES.blitz).toMatchObject({ autoMoveMinMs: 400, autoMoveMaxMs: 1800 });
+    expect(TIME_CONTROL_PROFILES.rapid).toMatchObject({ autoMoveMinMs: 700, autoMoveMaxMs: 3200 });
+    expect(TIME_CONTROL_PROFILES.daily).toMatchObject({ autoMoveMinMs: 1200, autoMoveMaxMs: 4500 });
+    expect(TIME_CONTROL_PROFILES.bot).toMatchObject({ autoMoveMinMs: 250, autoMoveMaxMs: 900 });
+    expect(DEFAULT_CONFIG.autoMoveMinMs).toBe(400);
+    expect(DEFAULT_CONFIG.autoMoveMaxMs).toBe(1800);
   });
 });
 

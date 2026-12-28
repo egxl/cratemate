@@ -1,6 +1,7 @@
 import type { PremoveMode, StrategyKind } from './protocol';
 
 export type PlayingAs = 'auto' | 'white' | 'black' | 'both';
+export type BackendPreference = 'auto' | 'rust' | 'wasm';
 export type PuzzleTimeMode = 'zero' | 'legit' | 'hour';
 export type PremoveModeKind = PremoveMode['mode'];
 
@@ -15,6 +16,7 @@ export interface HotkeyConfig {
 export interface CratemateConfig {
   bridgeUrl: string;
   bridgeAuthToken: string;
+  backendPreference: BackendPreference;
   legitMode: boolean;
   playingAs: PlayingAs;
 
@@ -80,6 +82,7 @@ export interface CratemateConfig {
 export const DEFAULT_CONFIG: CratemateConfig = {
   bridgeUrl: 'ws://127.0.0.1:27182/ws',
   bridgeAuthToken: '',
+  backendPreference: 'auto',
   legitMode: false,
   playingAs: 'auto',
 
@@ -100,11 +103,11 @@ export const DEFAULT_CONFIG: CratemateConfig = {
 
   arenaEnabled: false,
   arenaEngineId: 'drawfish',
-  arenaStrategy: 'drawfish',
+  arenaStrategy: 'best',
 
   autoMove: false,
-  autoMoveMinMs: 350,
-  autoMoveMaxMs: 1200,
+  autoMoveMinMs: 400,
+  autoMoveMaxMs: 1800,
   autoMoveOpeningSpeedup: true,
   autoMoveComplexityScaling: true,
   ponderPreview: true,
@@ -141,6 +144,22 @@ export const DEFAULT_CONFIG: CratemateConfig = {
     toggleConsole: 'Alt+C',
   },
 };
+
+export function normalizeConfig(raw: Partial<CratemateConfig>): CratemateConfig {
+  const config = { ...DEFAULT_CONFIG, ...raw };
+
+  if (config.strategy === 'drawfish' || config.strategy === 'worst_drawfish') {
+    config.primaryEngineId = 'drawfish';
+    config.strategy = config.strategy === 'drawfish' ? 'best' : 'worstfish';
+  }
+
+  if (config.arenaStrategy === 'drawfish' || config.arenaStrategy === 'worst_drawfish') {
+    config.arenaEngineId = 'drawfish';
+    config.arenaStrategy = config.arenaStrategy === 'drawfish' ? 'best' : 'worstfish';
+  }
+
+  return config;
+}
 
 export function toPremoveMode(cfg: CratemateConfig): PremoveMode {
   switch (cfg.premoveMode) {
