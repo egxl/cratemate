@@ -2,6 +2,7 @@
 
 import type {
   BookCandidate,
+  ClockState,
   CratemateConfig,
   EngineSummary,
   PremoveMode,
@@ -12,6 +13,23 @@ import type {
 } from '@cratemate/shared';
 
 export type EngineBackend = 'rust' | 'wasm' | 'offline';
+
+export type BoardMode = 'playing' | 'analysis' | 'observing' | 'passive-observing' | (string & {});
+
+export interface BoardStatePayload {
+  fen: string;
+  turn: 'w' | 'b';
+  playingAs: 'w' | 'b' | null;
+  boardMode: BoardMode;
+  gameOver: boolean;
+  clocks: ClockState | null;
+  timeControl: TimeControlCategory;
+  prevFen: string | null;
+  lastMoveUci: string | null;
+  plyCount: number;
+  legalMoveCount?: number;
+  historyUci: string[];
+}
 
 export interface LogEntry {
   ts: number;
@@ -61,3 +79,21 @@ export type UiEvent =
 
 export const MAIN_TO_ISO_EVENT = 'cratemate:main-to-iso';
 export const ISO_TO_MAIN_EVENT = 'cratemate:iso-to-main';
+
+/** Serialize cross-world CustomEvent payloads as primitive strings so Firefox Xray wrappers never block access. */
+export function encodeBridgeDetail(detail: Record<string, unknown>): string {
+  return JSON.stringify(detail);
+}
+
+export function decodeBridgeDetail<T = any>(ev: Event): T | null {
+  const raw = (ev as CustomEvent).detail;
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return null;
+    }
+  }
+  return raw as T;
+}

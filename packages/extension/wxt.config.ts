@@ -16,7 +16,7 @@ export default defineConfig({
       48: 'icon/48.png',
       128: 'icon/128.png',
     },
-    permissions: ['storage', 'tabs', ...(browser === 'firefox' ? [] : ['sidePanel'])],
+    permissions: ['storage', 'tabs', ...(browser === 'firefox' ? [] : ['sidePanel', 'offscreen'])],
     host_permissions: [
       'https://www.chess.com/*',
       'http://127.0.0.1/*',

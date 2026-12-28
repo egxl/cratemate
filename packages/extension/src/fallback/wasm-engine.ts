@@ -10,29 +10,40 @@ export interface WasmSearchCallbacks {
   onError: (err: string) => void;
 }
 
-export class WasmFallbackEngine {
+type PendingSearch = {
+  fen: string;
+  strategy: StrategySpec;
+  movetimeMs: number;
+  cb: WasmSearchCallbacks;
+};
+
+export class DirectWasmEngine {
   private worker: Worker | null = null;
   private ready = false;
   private active = false;
   private pvs = new Map<number, { depth: number; score: Score; pv: string[] }>();
   private currentCallbacks: WasmSearchCallbacks | null = null;
   private currentStrategy: StrategySpec | null = null;
+  private pendingSearch: PendingSearch | null = null;
 
   private ensureWorker(): Worker | null {
     if (this.worker) return this.worker;
     try {
-      const url = browser.runtime.getURL('/wasm/stockfish.js' as any);
+      const url = browser.runtime.getURL('/wasm/stockfish.js');
       const w = new Worker(url);
       w.onmessage = (ev: MessageEvent<string>) => this.handleLine(String(ev.data ?? ''));
       w.onerror = (ev) => {
-        this.ready = false;
-        this.currentCallbacks?.onError(`WASM fallback unavailable: ${ev.message || 'missing wasm/stockfish.js'}`);
+        const cb = this.pendingSearch?.cb ?? this.currentCallbacks;
+        this.dispose();
+        cb?.onError(`WASM fallback unavailable: ${ev.message || 'missing wasm/stockfish.js'}`);
       };
-      w.postMessage('uci');
       this.worker = w;
+      w.postMessage('uci');
       return w;
     } catch (err) {
-      this.currentCallbacks?.onError(
+      const cb = this.pendingSearch?.cb;
+      this.dispose();
+      cb?.onError(
         `WASM fallback not loaded (${err instanceof Error ? err.message : String(err)})`,
       );
       return null;
@@ -42,8 +53,12 @@ export class WasmFallbackEngine {
   private handleLine(line: string): void {
     const trimmed = line.trim();
     if (trimmed === 'uciok') {
-      this.ready = true;
       this.worker?.postMessage('isready');
+      return;
+    }
+    if (trimmed === 'readyok') {
+      this.ready = true;
+      this.startPendingSearch();
       return;
     }
     if (trimmed.startsWith('info ') && this.currentCallbacks) {
@@ -70,32 +85,43 @@ export class WasmFallbackEngine {
     }
     if (trimmed.startsWith('bestmove ')) {
       this.active = false;
+      const cb = this.currentCallbacks;
+      this.currentCallbacks = null;
+      if (!cb) {
+        this.startPendingSearch();
+        return;
+      }
       const best = trimmed.split(/\s+/)[1] || '';
       const summaries: PvSummary[] = [...this.pvs.entries()]
         .sort((a, b) => a[0] - b[0])
         .map(([multipv, v]) => ({ multipv, depth: v.depth, score: v.score, pv: v.pv }));
 
       let chosen = best;
-      if (
-        (this.currentStrategy?.kind === 'worstfish' || this.currentStrategy?.kind === 'worst_drawfish') &&
-        summaries.length > 1
-      ) {
+      const kind = this.currentStrategy?.kind;
+      if ((kind === 'worstfish' || kind === 'worst_drawfish' || kind === 'equalizer') && summaries.length > 1) {
         const scoreKey = (s: Score) =>
           s.type === 'mate' ? (s.value < 0 ? -1e6 - s.value : 1e6 - s.value) : s.value;
-        const worst = [...summaries].sort((a, b) => scoreKey(a.score) - scoreKey(b.score))[0];
-        if (worst?.pv[0]) chosen = worst.pv[0];
+        const rank = (s: Score) => kind === 'equalizer' ? Math.abs(scoreKey(s)) : scoreKey(s);
+        const selected = [...summaries].sort((a, b) => rank(a.score) - rank(b.score))[0];
+        if (selected?.pv[0]) chosen = selected.pv[0];
       }
 
-      const cb = this.currentCallbacks;
-      this.currentCallbacks = null;
-      cb?.onDone(chosen, summaries);
+      cb.onDone(chosen, summaries);
     }
   }
 
   search(fen: string, strategy: StrategySpec, movetimeMs: number, cb: WasmSearchCallbacks): void {
-    const w = this.ensureWorker();
-    if (!w) return;
-    if (this.active) w.postMessage('stop');
+    this.stop();
+    this.pendingSearch = { fen, strategy, movetimeMs, cb };
+    this.ensureWorker();
+    this.startPendingSearch();
+  }
+
+  private startPendingSearch(): void {
+    const w = this.worker;
+    if (!w || !this.ready || this.active || !this.pendingSearch) return;
+    const { fen, strategy, movetimeMs, cb } = this.pendingSearch;
+    this.pendingSearch = null;
     this.pvs.clear();
     this.currentCallbacks = cb;
     this.currentStrategy = strategy;
@@ -120,10 +146,10 @@ export class WasmFallbackEngine {
   }
 
   stop(): void {
-    if (this.worker && this.active) {
-      this.worker.postMessage('stop');
-      this.active = false;
-    }
+    this.pendingSearch = null;
+    if (this.active && this.currentCallbacks) this.worker?.postMessage('stop');
+    // Wait for this search's bestmove before starting the next one.
+    this.currentCallbacks = null;
   }
 
   isReady(): boolean {
@@ -135,5 +161,145 @@ export class WasmFallbackEngine {
     this.worker = null;
     this.ready = false;
     this.active = false;
+    this.pendingSearch = null;
+    this.currentCallbacks = null;
+  }
+}
+
+export type WasmOffscreenCommand =
+  | { target: 'cratemate-offscreen'; type: 'WASM_SEARCH'; searchId: number; fen: string; strategy: StrategySpec; movetimeMs: number }
+  | { target: 'cratemate-offscreen'; type: 'WASM_STOP' | 'WASM_DISPOSE' };
+
+export type WasmOffscreenResult = { target: 'cratemate-bg'; searchId: number } & (
+  | { type: 'WASM_INFO'; info: Parameters<WasmSearchCallbacks['onInfo']>[0] }
+  | { type: 'WASM_DONE'; bestMove: string; topPvs: PvSummary[] }
+  | { type: 'WASM_ERROR'; error: string }
+);
+
+const OFFSCREEN_PATH = 'offscreen.html';
+let creatingOffscreen: Promise<void> | null = null;
+
+async function createOffscreenIfMissing(): Promise<void> {
+  const { chrome, clients } = globalThis as typeof globalThis & {
+    chrome?: {
+      runtime: {
+        getContexts?(filter: { contextTypes: ['OFFSCREEN_DOCUMENT']; documentUrls: string[] }): Promise<unknown[]>;
+      };
+      offscreen?: {
+        createDocument(options: { url: string; reasons: ['WORKERS']; justification: string }): Promise<void>;
+        hasDocument?(): Promise<boolean>;
+      };
+    };
+    clients?: { matchAll(): Promise<Array<{ url: string }>> };
+  };
+  if (!chrome?.offscreen) throw new Error('Chrome offscreen API is unavailable');
+
+  const url = browser.runtime.getURL('/offscreen.html');
+  if (chrome.runtime.getContexts) {
+    const contexts = await chrome.runtime.getContexts({
+      contextTypes: ['OFFSCREEN_DOCUMENT'],
+      documentUrls: [url],
+    });
+    if (contexts.length > 0) return;
+  } else if (chrome.offscreen.hasDocument) {
+    if (await chrome.offscreen.hasDocument()) return;
+  } else if ((await clients?.matchAll())?.some((client) => client.url === url)) {
+    return;
+  }
+
+  await chrome.offscreen.createDocument({
+    url: OFFSCREEN_PATH,
+    reasons: ['WORKERS'],
+    justification: 'Run Stockfish WASM fallback engine in a Web Worker when Rust bridge is offline',
+  });
+}
+
+function ensureOffscreen(): Promise<void> {
+  creatingOffscreen ??= createOffscreenIfMissing().finally(() => {
+    creatingOffscreen = null;
+  });
+  return creatingOffscreen;
+}
+
+export class WasmFallbackEngine {
+  private readonly direct = typeof Worker !== 'undefined' ? new DirectWasmEngine() : null;
+  private activeSearchId = Date.now();
+  private currentCallbacks: WasmSearchCallbacks | null = null;
+  private listening = false;
+  private ready = false;
+
+  private readonly onMessage = (message: unknown): void => {
+    const msg = message as WasmOffscreenResult | null;
+    const cb = this.currentCallbacks;
+    if (!cb || msg?.target !== 'cratemate-bg' || msg.searchId !== this.activeSearchId) return;
+
+    switch (msg.type) {
+      case 'WASM_INFO':
+        this.ready = true;
+        cb.onInfo(msg.info);
+        break;
+      case 'WASM_DONE':
+        this.ready = true;
+        this.currentCallbacks = null;
+        cb.onDone(msg.bestMove, msg.topPvs);
+        break;
+      case 'WASM_ERROR':
+        this.ready = false;
+        this.currentCallbacks = null;
+        cb.onError(msg.error);
+        break;
+    }
+  };
+
+  search(fen: string, strategy: StrategySpec, movetimeMs: number, cb: WasmSearchCallbacks): void {
+    if (this.direct) {
+      this.direct.search(fen, strategy, movetimeMs, cb);
+      return;
+    }
+    if (!this.listening) {
+      browser.runtime.onMessage.addListener(this.onMessage);
+      this.listening = true;
+    }
+
+    const searchId = ++this.activeSearchId;
+    this.currentCallbacks = cb;
+    void ensureOffscreen().then(() => {
+      if (searchId !== this.activeSearchId) return;
+      return browser.runtime.sendMessage({
+        target: 'cratemate-offscreen', type: 'WASM_SEARCH', searchId, fen, strategy, movetimeMs,
+      } satisfies WasmOffscreenCommand);
+    }).catch((err: unknown) => {
+      if (searchId !== this.activeSearchId) return;
+      this.ready = false;
+      this.currentCallbacks = null;
+      cb.onError(`WASM fallback unavailable: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
+
+  private cancelOffscreen(type: 'WASM_STOP' | 'WASM_DISPOSE'): void {
+    ++this.activeSearchId;
+    this.currentCallbacks = null;
+    void browser.runtime.sendMessage({ target: 'cratemate-offscreen', type } satisfies WasmOffscreenCommand)
+      .catch(() => { /* The offscreen document may not exist yet. */ });
+  }
+
+  stop(): void {
+    if (this.direct) this.direct.stop();
+    else this.cancelOffscreen('WASM_STOP');
+  }
+
+  isReady(): boolean {
+    return this.direct?.isReady() ?? this.ready;
+  }
+
+  dispose(): void {
+    if (this.direct) {
+      this.direct.dispose();
+      return;
+    }
+    this.cancelOffscreen('WASM_DISPOSE');
+    if (this.listening) browser.runtime.onMessage.removeListener(this.onMessage);
+    this.listening = false;
+    this.ready = false;
   }
 }
