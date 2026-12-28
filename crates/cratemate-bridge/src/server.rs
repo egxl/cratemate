@@ -62,9 +62,8 @@ fn max_request_hash_mb() -> u32 {
 fn physical_memory_mb() -> Option<u32> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kb = text.lines().find_map(|line| {
-        let mut parts = line.split_whitespace();
-        (parts.next()? == "MemTotal:").then(|| parts.next()?.parse::<u64>().ok())?
-    })??;
+        line.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok()
+    })?;
     Some((kb / 1024).min(u32::MAX as u64) as u32)
 }
 

@@ -132,7 +132,7 @@ async fn enforces_auth_token_when_configured() {
     ws.send(Message::Text(
         serde_json::to_string(&ClientMessage::Hello {
             auth_token: Some("secret-token".into()),
-            client_version: "0.3.0".into(),
+            client_version: "0.3.1".into(),
         })
         .unwrap()
         .into(),
