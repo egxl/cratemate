@@ -4,6 +4,7 @@ export type PlayingAs = 'auto' | 'white' | 'black' | 'both';
 export type BackendPreference = 'auto' | 'rust' | 'wasm';
 export type PuzzleTimeMode = 'zero' | 'legit' | 'hour';
 export type PremoveModeKind = PremoveMode['mode'];
+export type UiMode = 'hud' | 'sidepanel';
 
 export interface HotkeyConfig {
   toggleHud: string;
@@ -55,6 +56,7 @@ export interface CratemateConfig {
   profileAutoDetect: boolean;
 
   // Visuals
+  uiMode: UiMode;
   hudVisible: boolean;
   hudCollapsed: boolean;
   evalBarEnabled: boolean;
@@ -117,6 +119,7 @@ export const DEFAULT_CONFIG: CratemateConfig = {
   autoQueue: false,
   profileAutoDetect: true,
 
+  uiMode: 'hud',
   hudVisible: true,
   hudCollapsed: false,
   evalBarEnabled: true,
@@ -147,6 +150,10 @@ export const DEFAULT_CONFIG: CratemateConfig = {
 
 export function normalizeConfig(raw: Partial<CratemateConfig>): CratemateConfig {
   const config = { ...DEFAULT_CONFIG, ...raw };
+
+  if (config.uiMode !== 'hud' && config.uiMode !== 'sidepanel') {
+    config.uiMode = 'hud';
+  }
 
   if (config.strategy === 'drawfish' || config.strategy === 'worst_drawfish') {
     config.primaryEngineId = 'drawfish';

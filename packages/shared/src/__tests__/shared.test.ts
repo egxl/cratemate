@@ -11,6 +11,18 @@ import {
 } from '../index';
 
 describe('config normalization', () => {
+  it('defaults to the floating HUD', () => {
+    expect(DEFAULT_CONFIG.uiMode).toBe('hud');
+  });
+
+  it('preserves the side panel mode', () => {
+    expect(normalizeConfig({ uiMode: 'sidepanel' }).uiMode).toBe('sidepanel');
+  });
+
+  it('falls back to the floating HUD for an invalid stored mode', () => {
+    expect(normalizeConfig({ uiMode: 'both' as typeof DEFAULT_CONFIG.uiMode }).uiMode).toBe('hud');
+  });
+
   it('defaults the arena to Drawfish with the best strategy', () => {
     expect(DEFAULT_CONFIG.arenaEngineId).toBe('drawfish');
     expect(DEFAULT_CONFIG.arenaStrategy).toBe('best');
