@@ -42,6 +42,10 @@ impl PolyglotBook {
         })
     }
 
+    pub fn entry_count(&self) -> u64 {
+        self.entry_count
+    }
+
     pub fn polyglot_hash(pos: &Chess) -> u64 {
         let z: Zobrist64 = pos.zobrist_hash(EnPassantMode::Legal);
         z.0

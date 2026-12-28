@@ -50,6 +50,10 @@ impl SyzygyProber {
         Some(Self { tables, max_pieces })
     }
 
+    pub fn max_pieces(&self) -> usize {
+        self.max_pieces
+    }
+
     pub fn probe(&self, pos: &Chess) -> Result<Option<SyzygyHit>> {
         let piece_count = pos.board().occupied().count();
         if piece_count > self.max_pieces {

@@ -25,16 +25,25 @@ enum Commands {
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Download Stockfish, compile nmrugg/Drawfish, and generate engines.toml
+    /// Download Stockfish, compile nmrugg/Drawfish, fetch book & Syzygy tables, and update engines.toml
     Setup {
         #[arg(long)]
         skip_stockfish: bool,
         #[arg(long)]
         skip_drawfish: bool,
-        /// Overwrite existing engines.toml (and reinstall engines even if present)
+        /// Skip downloading the default Polyglot opening book
+        #[arg(long)]
+        skip_book: bool,
+        /// Skip downloading 3-4 piece Syzygy endgame tablebases
+        #[arg(long)]
+        skip_syzygy: bool,
+        /// Also download 5-piece Syzygy endgame tablebases (~1 GB)
+        #[arg(long)]
+        syzygy_5: bool,
+        /// Overwrite existing engines.toml (and reinstall engines/assets even if present)
         #[arg(long)]
         force: bool,
-        /// Skip downloading or installing engines that already exist
+        /// Skip downloading or installing engines/assets that already exist
         #[arg(long)]
         if_missing: bool,
     },
@@ -76,10 +85,25 @@ async fn main() -> Result<()> {
         Commands::Setup {
             skip_stockfish,
             skip_drawfish,
+            skip_book,
+            skip_syzygy,
+            syzygy_5,
             force,
             if_missing,
         } => {
-            setup::run_setup(&cfg_path, skip_stockfish, skip_drawfish, force, if_missing).await?;
+            setup::run_setup(
+                &cfg_path,
+                setup::SetupOptions {
+                    skip_stockfish,
+                    skip_drawfish,
+                    skip_book,
+                    skip_syzygy,
+                    syzygy_5,
+                    force,
+                    if_missing,
+                },
+            )
+            .await?;
         }
         Commands::Doctor => {
             setup::run_doctor(&cfg_path).await?;
