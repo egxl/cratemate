@@ -162,6 +162,10 @@ jobs:
             EXTRA_CXX="${EXTRA_CXX} -arch ${{ matrix.cross_arch }}"
             EXTRA_LD="-arch ${{ matrix.cross_arch }}"
           fi
+          if [[ "${{ matrix.label }}" == "macos-arm64" ]]; then
+            # Drawfish's older Makefile emits "-arch any" for general-64 on Darwin; patch it to arm64.
+            sed -i '' 's/-arch $(arch)/-arch arm64/g; s/-mmacosx-version-min=10\.9/-mmacosx-version-min=11.0/g' drawfish-src/src/Makefile
+          fi
           for ARCH in ${{ matrix.drawfish_arches }}; do
             echo "Trying Drawfish ARCH=${ARCH} COMP=${{ matrix.drawfish_comp }}..."
             if make -C drawfish-src/src clean || true; then :; fi
