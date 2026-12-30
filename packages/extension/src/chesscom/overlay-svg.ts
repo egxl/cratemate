@@ -7,6 +7,12 @@
 import type { BookCandidate, PvSummary, QualityClass } from '@cratemate/shared';
 import type { ChesscomBoardElement } from './board-adapter';
 
+import type { MainRenderPayload } from '../ui/messages';
+import type { BoardInspection } from './board-inspector';
+
+const layers = ['bg', 'pos', 'tactics', 'intent', 'inspector', 'arrows', 'hint', 'badge'] as const;
+type Layer = typeof layers[number];
+
 export interface ThreatOverlay {
   pins: string[];
   undefended: string[];
@@ -16,6 +22,12 @@ export interface ThreatOverlay {
 
 export interface OverlayState {
   flipped: boolean;
+  allowSolutionArrows: boolean;
+  currentFen?: string;
+  learningOverlay?: MainRenderPayload['learningOverlay'];
+  learningConfig?: MainRenderPayload['config'];
+  inspection?: BoardInspection | null;
+  coordinateFlash?: string | null;
   primaryColor: string;
   arenaColor: string;
   ponderColor: string;
@@ -68,6 +80,8 @@ function el<K extends keyof SVGElementTagNameMap>(
 }
 
 export class BoardOverlay {
+  private groups = new Map<Layer, SVGGElement>();
+  private defs: SVGDefsElement | null = null;
   private svg: SVGSVGElement | null = null;
   private resizeObs: ResizeObserver | null = null;
   private attachedBoard: ChesscomBoardElement | null = null;
@@ -93,6 +107,13 @@ export class BoardOverlay {
     }
     board.appendChild(svg);
     this.svg = svg;
+    this.defs = el('defs', {});
+    svg.appendChild(this.defs);
+    for (const layer of layers) {
+      const group = el('g', { class: `cm-layer-${layer}`, 'pointer-events': 'none' });
+      this.groups.set(layer, group);
+      svg.appendChild(group);
+    }
 
     this.resizeObs = new ResizeObserver(() => {
       if (!this.svg) return;
@@ -108,16 +129,19 @@ export class BoardOverlay {
     this.resizeObs = null;
     this.svg?.remove();
     this.svg = null;
+    this.defs = null;
+    this.groups.clear();
     this.attachedBoard = null;
   }
 
   clear(): void {
-    if (this.svg) this.svg.innerHTML = '';
+    this.defs?.replaceChildren();
+    for (const group of this.groups.values()) group.replaceChildren();
   }
 
   hide(): void {
     if (this.svg) {
-      this.svg.innerHTML = '';
+      this.clear();
       this.svg.style.display = 'none';
     }
   }
@@ -129,10 +153,10 @@ export class BoardOverlay {
   render(state: OverlayState): void {
     if (!this.svg) return;
     this.svg.style.display = 'block';
-    this.svg.innerHTML = '';
-
-    const defs = el('defs', {});
-    this.svg.appendChild(defs);
+    this.clear();
+    const defs = this.defs!;
+    const group = (layer: Layer) => this.groups.get(layer)!;
+    let arrowLayer: Layer = 'tactics';
 
     const addMarker = (id: string, color: string) => {
       const marker = el('marker', {
@@ -179,7 +203,7 @@ export class BoardOverlay {
       const x2 = b.x - (dx / dist) * endOffset;
       const y2 = b.y - (dy / dist) * endOffset;
 
-      this.svg!.appendChild(
+      group(arrowLayer).appendChild(
         el('line', {
           x1,
           y1,
@@ -200,7 +224,7 @@ export class BoardOverlay {
       for (const pin of state.threats.pins) {
         const pt = sqToCoords(pin, state.flipped);
         if (!pt) continue;
-        this.svg.appendChild(
+        group('tactics').appendChild(
           el('rect', {
             x: pt.x - 50,
             y: pt.y - 50,
@@ -222,51 +246,66 @@ export class BoardOverlay {
       }
     }
 
-    // 2. Opening book candidates
-    for (let i = 0; i < Math.min(state.bookCandidates.length, 3); i++) {
-      const cand = state.bookCandidates[i];
-      if (cand.uci.length >= 4) {
+    this.renderLearning(state, group);
+    arrowLayer = 'arrows';
+    if (state.allowSolutionArrows && state.multiPvArrows > 0) {
+      // 2. Opening book candidates
+      for (let i = 0; i < Math.min(state.bookCandidates.length, 3); i++) {
+        const cand = state.bookCandidates[i];
+        if (cand.uci.length >= 4) {
+          drawArrow(
+            cand.uci.slice(0, 2),
+            cand.uci.slice(2, 4),
+            'cm-book',
+            state.bookColor,
+            14 - i * 2.5,
+            0.7 - i * 0.18,
+          );
+        }
+      }
+
+      // 3. Multi-PV arrows (rank 1 bold -> rank N translucent)
+      const shown = state.primaryPvs.slice(0, Math.max(0, state.multiPvArrows));
+      if (shown.length > 0) {
+        for (let i = shown.length - 1; i >= 0; i--) {
+          const mv = shown[i].pv[0];
+          if (!mv || mv.length < 4) continue;
+          const opacity = i === 0 ? 0.88 : Math.max(0.28, 0.65 - i * 0.18);
+          const width = i === 0 ? 17 : Math.max(8, 13 - i * 2);
+          drawArrow(mv.slice(0, 2), mv.slice(2, 4), 'cm-primary', state.primaryColor, width, opacity);
+        }
+      } else if (state.primaryMove && state.primaryMove.length >= 4) {
+        drawArrow(state.primaryMove.slice(0, 2), state.primaryMove.slice(2, 4), 'cm-primary', state.primaryColor, 17, 0.88);
+      }
+
+      // 4. Arena secondary engine arrow
+      if (state.arenaMove && state.arenaMove.length >= 4) {
+        drawArrow(state.arenaMove.slice(0, 2), state.arenaMove.slice(2, 4), 'cm-arena', state.arenaColor, 14, 0.78);
+      }
+
+      // 5. Ponder / Premove preview dashed arrow
+      if (state.ponderReply && state.ponderReply.length >= 4) {
         drawArrow(
-          cand.uci.slice(0, 2),
-          cand.uci.slice(2, 4),
-          'cm-book',
-          state.bookColor,
-          14 - i * 2.5,
-          0.7 - i * 0.18,
+          state.ponderReply.slice(0, 2),
+          state.ponderReply.slice(2, 4),
+          'cm-ponder',
+          state.ponderColor,
+          state.premoveApproved ? 15 : 11,
+          state.premoveApproved ? 0.88 : 0.55,
+          !state.premoveApproved,
         );
       }
-    }
 
-    // 3. Multi-PV arrows (rank 1 bold -> rank N translucent)
-    const shown = state.primaryPvs.slice(0, Math.max(0, state.multiPvArrows));
-    if (shown.length > 0) {
-      for (let i = shown.length - 1; i >= 0; i--) {
-        const mv = shown[i].pv[0];
-        if (!mv || mv.length < 4) continue;
-        const opacity = i === 0 ? 0.88 : Math.max(0.28, 0.65 - i * 0.18);
-        const width = i === 0 ? 17 : Math.max(8, 13 - i * 2);
-        drawArrow(mv.slice(0, 2), mv.slice(2, 4), 'cm-primary', state.primaryColor, width, opacity);
-      }
-    } else if (state.primaryMove && state.primaryMove.length >= 4) {
-      drawArrow(state.primaryMove.slice(0, 2), state.primaryMove.slice(2, 4), 'cm-primary', state.primaryColor, 17, 0.88);
     }
-
-    // 4. Arena secondary engine arrow
-    if (state.arenaMove && state.arenaMove.length >= 4) {
-      drawArrow(state.arenaMove.slice(0, 2), state.arenaMove.slice(2, 4), 'cm-arena', state.arenaColor, 14, 0.78);
+    const learning = state.learningOverlay;
+    const hint = learning?.hintData;
+    arrowLayer = 'hint';
+    if (hint?.step === 3) {
+      drawArrow(hint.bestUci.slice(0, 2), hint.bestUci.slice(2, 4), 'cm-primary', state.primaryColor, 17, 0.9);
     }
-
-    // 5. Ponder / Premove preview dashed arrow
-    if (state.ponderReply && state.ponderReply.length >= 4) {
-      drawArrow(
-        state.ponderReply.slice(0, 2),
-        state.ponderReply.slice(2, 4),
-        'cm-ponder',
-        state.ponderColor,
-        state.premoveApproved ? 15 : 11,
-        state.premoveApproved ? 0.88 : 0.55,
-        !state.premoveApproved,
-      );
+    if (learning?.missedMoveGhostUci && state.currentFen && learning.missedMoveGhostFen === state.currentFen) {
+      const move = learning.missedMoveGhostUci;
+      drawArrow(move.slice(0, 2), move.slice(2, 4), 'cm-primary', state.primaryColor, 12, 0.48, true);
     }
 
     // 6. Move quality badge on destination square corner
@@ -274,9 +313,10 @@ export class BoardOverlay {
       const dest = sqToCoords(state.qualityBadge.uci.slice(2, 4), state.flipped);
       if (dest) {
         const meta = QUALITY_BADGE_META[state.qualityBadge.classification];
+        if (!meta) return;
         const cx = dest.x + 31;
         const cy = dest.y - 31;
-        this.svg.appendChild(
+        group('badge').appendChild(
           el('circle', {
             cx,
             cy,
@@ -296,8 +336,148 @@ export class BoardOverlay {
           'text-anchor': 'middle',
         });
         text.textContent = meta.label;
-        this.svg.appendChild(text);
+        group('badge').appendChild(text);
       }
+    }
+  }
+
+  private renderLearning(state: OverlayState, group: (layer: Layer) => SVGGElement): void {
+    const overlay = state.learningOverlay;
+    const snapshot = overlay?.snapshot;
+    const config = state.learningConfig;
+    if (!config || !snapshot || snapshot.fen !== state.currentFen) return;
+    const { tactics, positional } = snapshot;
+    const box = (layer: Layer, square: string, color: string, opacity: number, outline = false) => {
+      const point = sqToCoords(square, state.flipped);
+      if (!point) return;
+      group(layer).appendChild(el('rect', {
+        x: point.x - 47, y: point.y - 47, width: 94, height: 94, rx: 7,
+        fill: outline ? 'none' : color, 'fill-opacity': opacity,
+        stroke: outline ? color : 'none', 'stroke-opacity': opacity, 'stroke-width': 5,
+      }));
+    };
+    const dot = (layer: Layer, square: string, color: string, radius = 11, ring = false) => {
+      const point = sqToCoords(square, state.flipped);
+      if (!point) return;
+      return group(layer).appendChild(el('circle', {
+        cx: point.x, cy: point.y, r: radius, fill: ring ? 'none' : color, 'fill-opacity': 0.82,
+        stroke: ring ? color : 'none', 'stroke-width': 5, 'stroke-opacity': 0.85,
+      }));
+    };
+    const line = (layer: Layer, from: string, to: string, color: string, width = 5) => {
+      const a = sqToCoords(from, state.flipped);
+      const b = sqToCoords(to, state.flipped);
+      if (!a || !b) return;
+      group(layer).appendChild(el('line', {
+        x1: a.x, y1: a.y, x2: b.x, y2: b.y, stroke: color, 'stroke-width': width,
+        'stroke-opacity': 0.72, 'stroke-linecap': 'round',
+      }));
+    };
+
+    if (config.learningControlHeatmap) {
+      for (const cell of tactics.squareControlHeatmap) {
+        if (cell.balance) box('bg', cell.sq, cell.balance > 0 ? '#32a887' : '#e17055', 0.08 * Math.abs(cell.balance));
+      }
+    }
+    if (config.learningTabooSquares) {
+      tactics.tabooSquares.kingTaboo.forEach(sq => box('bg', sq, '#e45755', 0.34, true));
+      tactics.tabooSquares.queenTaboo.forEach(sq => box('bg', sq, '#ed9a39', 0.24, true));
+    }
+    if (config.learningColorComplexHoles) {
+      Object.values(positional.colorComplexHoles.holes).flat().forEach(sq => dot('bg', sq, '#a17ac8', 8));
+    }
+    if (config.learningEndgameGeometry) {
+      for (const geometry of positional.endgameGeometry.ruleOfSquareBoxes) {
+        geometry.boxSquares.forEach(sq => box('pos', sq, geometry.canCatch ? '#6aa4d4' : '#e7b559', 0.19));
+      }
+      positional.endgameGeometry.keySquares.forEach(sq => dot('pos', sq, '#ffd26a', 14));
+    }
+    if (config.learningOpenHighways) {
+      for (const { file } of tactics.openHighways.openFiles) line('pos', file + '1', file + '8', '#68b6dd', 7);
+      for (const { name } of tactics.openHighways.longDiagonals) line('pos', name.slice(0, 2), name.slice(3), '#68b6dd');
+      tactics.openHighways.seventhRank.forEach(({ sq }) => dot('pos', sq, '#68b6dd', 32, true));
+    }
+    if (config.learningCenterTugOfWar) positional.centerControl.contestedCenter.forEach(sq => box('pos', sq, '#eac167', 0.4, true));
+    if (config.learningPositionalRadar) {
+      Object.values(positional.positionalRadar.passedPawns).flat().forEach(sq => dot('pos', sq, '#53b7a0', 34, true));
+      Object.values(positional.positionalRadar.outposts).flat().forEach(sq => dot('pos', sq, '#72c4f3'));
+      Object.values(tactics.lpdoAndHarmony.pawnChainBases).flat().forEach(sq => box('pos', sq, '#a7bc74', 0.43, true));
+    }
+    if (config.learningTarraschBlockade) {
+      positional.tarraschBlockade.blockadeSquares.forEach(sq => box('pos', sq, '#75c7c9', 0.48, true));
+    }
+    const weakest = positional.weakestTarget?.square;
+    if (config.learningWeakestTarget && weakest) {
+      const point = sqToCoords(weakest, state.flipped);
+      dot('pos', weakest, '#f6aa5e', 32, true);
+      if (point) group('pos').appendChild(el('path', {
+        d: `M ${point.x - 40} ${point.y} h 16 m 48 0 h 16 M ${point.x} ${point.y - 40} v 16 m 0 48 v 16`,
+        stroke: '#f6aa5e', 'stroke-width': 5,
+      }));
+    }
+    if (config.learningPawnStormHooks) positional.pawnStormHooks.hooks.forEach(({ sq }) => dot('pos', sq, '#f9a56c', 25, true));
+    if (config.learningPawnBreaks) positional.pawnBreaks.forEach(({ to }) => dot('pos', to, '#ebc846', 10));
+    if (config.learningBoardVision) {
+      const motifs = tactics.tacticalMotifs;
+      motifs.hanging.forEach(({ sq }) => dot('tactics', sq, '#ee675f', 34, true));
+      motifs.forks.forEach(({ attacker, targets }) => targets.forEach(sq => line('tactics', attacker, sq, '#edbd55')));
+      motifs.skewers.forEach(({ attacker, back }) => line('tactics', attacker, back, '#edbd55'));
+    }
+    if (config.learningLpdoHarmony) Object.values(tactics.lpdoAndHarmony.lpdoByColor).flat().forEach(sq => dot('tactics', sq, '#ffc369', 27, true));
+    if (config.learningOverloadAlignment) {
+      const { overloaded, alignments } = tactics.overloadedAndAlignments;
+      overloaded.forEach(({ sq, defendedTargets }) => {
+        dot('tactics', sq, '#e6ac5e', 35, true);
+        defendedTargets.forEach(target => line('tactics', sq, target, '#e6ac5e', 3));
+      });
+      alignments.forEach(({ squares }) => line('tactics', squares[0], squares[squares.length - 1], '#f5a67a'));
+    }
+    if (config.learningKnightForkMagnets) tactics.knightForkMagnets.forEach(({ forkSq }) => dot('tactics', forkSq, '#ad90ee', 13));
+    if (config.learningPieceTrapRadar) tactics.trappedAndSleeping.trapped.forEach(({ sq }) => dot('tactics', sq, '#e45755', 40, true));
+    if (config.learningSleepingPieces) tactics.trappedAndSleeping.sleeping.forEach(({ sq }) => dot('tactics', sq, '#879aaf', 39, true));
+    if (config.learningBatteryDiscovery) {
+      tactics.batteriesAndDiscoveries.batteries.forEach(({ pieces }) => line('tactics', pieces[0], pieces[pieces.length - 1], '#5cbecd'));
+      tactics.batteriesAndDiscoveries.discoveryTriggers.forEach(({ blocker }) => box('tactics', blocker, '#5cbecd', 0.52, true));
+    }
+    if (config.learningCheckmatePatterns) tactics.checkmatePatterns.forEach(({ kingSq }) => box('tactics', kingSq, '#ee6868', 0.68, true));
+    if (config.learningOpponentIntent) {
+      const { newlyAttacked, lostDefenders, openedLines } = tactics.opponentIntent;
+      [...newlyAttacked, ...lostDefenders, ...openedLines].forEach(({ square }) => box('intent', square, '#ff8d65', 0.63, true));
+    }
+    const evaluation = state.inspection?.evaluation;
+    if (evaluation) {
+      if (config.learningDestinationSee) {
+        const colors = { safe: '#43bb87', risky: '#e9b950', blunder: '#ea6262' };
+        evaluation.destinations.forEach(({ to, safety }) => dot('inspector', to, colors[safety], 14, safety !== 'safe'));
+      }
+      if (config.learningHoverInspector) {
+        evaluation.inspector.attackers.forEach(sq => line('inspector', sq, evaluation.fromSq, '#ef776b', 4));
+        evaluation.inspector.defenders.forEach(sq => line('inspector', sq, evaluation.fromSq, '#71c3ef', 4));
+      }
+      if (config.learningSoleDefenderWarning) {
+        evaluation.soleDefenderOf.forEach(({ sq }) => {
+          const ring = dot('inspector', sq, '#ffb34d', 39, true);
+          if (ring && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+            ring.appendChild(el('animate', { attributeName: 'stroke-opacity', values: '0.35;0.9;0.35', dur: '1.2s', repeatCount: 'indefinite' }));
+          }
+        });
+      }
+    }
+    if (config.learningCoordinateTrainer && state.coordinateFlash) {
+      const point = sqToCoords(state.coordinateFlash, state.flipped);
+      if (point) {
+        const label = el('text', {
+          x: point.x, y: point.y + 31, 'text-anchor': 'middle', 'font-size': 24,
+          fill: 'white', stroke: '#272929', 'paint-order': 'stroke', 'stroke-width': 4,
+        });
+        label.textContent = state.coordinateFlash;
+        group('inspector').appendChild(label);
+      }
+    }
+    const hint = overlay?.hintData;
+    if (hint) {
+      dot('hint', hint.fromSq, '#ffd067', 44, true);
+      if (hint.step !== 1) hint.targetZoneSquares.forEach(sq => box('hint', sq, '#ffd067', 0.52, true));
     }
   }
 }

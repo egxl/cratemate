@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  abortActiveMoves,
   buildBezierPath,
   cancelQueuedPremove,
+  cancelExtensionPremove,
   computeHumanDelayMs,
   dispatchHumanizedMove,
   dispatchPremove,
@@ -227,26 +229,44 @@ describe('board input', () => {
     expect(dispatch.mock.calls[2][0].init.clientX).toBeGreaterThan(700);
   });
 
-  it('prefers native cancellation and falls back if a premove remains', () => {
-    const { game, dispatch } = setupBoard();
-    cancelQueuedPremove();
-    expect(game.premoves.cancel).toHaveBeenCalledOnce();
-    expect(dispatch).not.toHaveBeenCalled();
-    game.premoves.getQueue.mockReturnValue(['pending']);
-    cancelQueuedPremove();
-    expect(dispatch.mock.calls[0][0].type).toBe('contextmenu');
+  it('stops a gesture when its generation is aborted', async () => {
+    const { dispatch } = setupBoard();
+    const result = dispatchHumanizedMove('e2e4', true);
+    expect(dispatch.mock.calls.map(([event]) => event.type)).toEqual(['pointerdown']);
+    abortActiveMoves();
+    await vi.runAllTimersAsync();
+    expect(await result).toBe(false);
+    expect(dispatch.mock.calls.map(([event]) => event.type)).toEqual(['pointerdown']);
   });
 
-  it('rejects stale premoves and replaces the queue for a matching position', async () => {
+  it('does not cancel user-owned premoves', () => {
     const { game, dispatch } = setupBoard();
-    game.premoves.getQueue.mockReturnValueOnce(['old']).mockReturnValueOnce([]).mockReturnValue(['new']);
-    expect(await dispatchPremove('e7e5', 'stale')).toBe(false);
+    game.premoves.getQueue.mockReturnValue(['user']);
+    cancelQueuedPremove();
+    expect(game.premoves.cancel).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
-    const queued = dispatchPremove('e7e5', initialFen);
+  });
+
+  it('rejects stale positions and preserves user-owned queues', async () => {
+    const { game, dispatch } = setupBoard();
+    game.premoves.getQueue.mockReturnValue(['user']);
+    expect(await dispatchPremove('e7e5', 'stale')).toBe(false);
+    expect(await dispatchPremove('e7e5', initialFen)).toBe(false);
+    expect(game.premoves.cancel).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('cancels a premove placed by the extension', async () => {
+    const { game, dispatch } = setupBoard();
+    dispatch.mockImplementation(({ type }) => {
+      if (type === 'pointerup') game.premoves.getQueue.mockReturnValue(['queued']);
+      return true;
+    });
+    const pending = dispatchPremove('e7e5', initialFen);
     await vi.runAllTimersAsync();
-    expect(await queued).toBe(true);
+    expect(await pending).toBe(true);
+    cancelExtensionPremove();
     expect(game.premoves.cancel).toHaveBeenCalledOnce();
-    expect(dispatch.mock.calls.map(([event]) => event.type)).toEqual(['pointerdown', 'pointermove', 'pointerup']);
   });
 
   it('waits for animation before dispatching a premove', async () => {
@@ -323,6 +343,37 @@ describe('board adapter', () => {
     watcher.stop();
     expect(previous).toEqual([null, initialFen, null, null]);
     expect(listeners.size).toBe(0);
+  });
+
+  it('identifies flips, moves, navigation and resets without confusing board identities', () => {
+    const { board, game } = setupBoard();
+    const listeners = new Map<string, () => void>();
+    let line: Array<{ from: string; to: string }> = [];
+    let flipped = false;
+    Object.assign(game, {
+      on: (name: string, cb: () => void) => listeners.set(name, cb),
+      off: (name: string) => listeners.delete(name),
+      getOptions: () => ({ flipped }),
+      getCurrentFullLine: () => line,
+    });
+    vi.stubGlobal('MutationObserver', class { observe() {} disconnect() {} });
+    Object.assign(window, { setInterval, clearInterval });
+    const snapshots: NonNullable<ReturnType<typeof readBoardSnapshot>>[] = [];
+    const watcher = new BoardWatcher(snap => snapshots.push(snap));
+    watcher.start();
+    flipped = true;
+    listeners.get('UpdateOptions')!();
+    line = [{ from: 'e2', to: 'e4' }];
+    listeners.get('Move')!();
+    line = [];
+    listeners.get('Undo')!();
+    listeners.get('ResetGame')!();
+    watcher.stop();
+    expect(snapshots.map(s => s.eventKind)).toEqual(['load', 'flip', 'move', 'navigation', 'reset']);
+    expect(snapshots[0].gameId).toBe(snapshots[1].gameId);
+    expect(snapshots[4].gameId).not.toBe(snapshots[0].gameId);
+    expect(snapshots[0].boardInstanceId).toBe(readBoardSnapshot(board)?.boardInstanceId);
+    expect(snapshots[2].historyFingerprint).not.toBe(snapshots[3].historyFingerprint);
   });
 
   it('uses color clocks ahead of perspective and reads the current line and previous position', () => {

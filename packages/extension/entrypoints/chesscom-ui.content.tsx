@@ -1,45 +1,25 @@
 import { render } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
-import { DEFAULT_CONFIG } from '@cratemate/shared';
 import { App } from '../src/ui/App';
 import { EvalBar } from '../src/ui/EvalBar';
 import { clampHudPosition, HUD_POSITION_STORAGE_KEY, parseHudPosition, type HudPosition } from '../src/ui/hud-position';
 import {
+  createInitialSharedState,
   decodeBridgeDetail,
   encodeBridgeDetail,
   ISO_TO_MAIN_EVENT,
   MAIN_TO_ISO_EVENT,
   shouldShowHud,
+  type MainRenderPayload,
   type SharedState,
   type UiCommand,
 } from '../src/ui/messages';
 import styles from '../src/ui/styles.css?inline';
 
-const INITIAL_STATE: SharedState = {
-  config: DEFAULT_CONFIG,
-  backend: 'offline',
-  bridgeConnected: false,
-  engines: [],
-  hasBook: false,
-  hasSyzygy: false,
-  activeTabId: null,
-  pinnedTabId: null,
-  connectedTabs: [],
-  fen: null,
-  turn: 'w',
-  timeControl: 'rapid',
-  primaryPvs: [],
-  primaryMove: null,
-  primaryScore: null,
-  arenaMove: null,
-  arenaScore: null,
-  ponderReply: null,
-  premoveApproved: false,
-  premoveReason: null,
-  bookCandidates: [],
-  lastQuality: null,
-  logs: [],
-};
+const MAIN_ACTIONS = new Set([
+  'MAIN_STATE_UPDATE', 'CLEAR_OVERLAY', 'PANIC_CLEAR', 'REFRESH_BOARD',
+  'RECOMMENDATION', 'LOCAL_STRATEGY', 'PREMOVE_VERDICT', 'EXPLOIT',
+]);
 
 function matchesHotkey(e: KeyboardEvent, combo: string): boolean {
   const parts = combo
@@ -67,7 +47,8 @@ export default defineContentScript({
     let retry: number | null = null;
     let delayMs = 300;
     let pendingPanic = false;
-    let latestState: SharedState = INITIAL_STATE;
+    let lastRender: MainRenderPayload | null = null;
+    let latestState: SharedState = createInitialSharedState();
     const listeners = new Set<(s: SharedState) => void>();
 
     const relayToMain = (detail: Record<string, unknown>) => {
@@ -83,7 +64,18 @@ export default defineContentScript({
       delayMs = Math.min(delayMs * 2, 3000);
     }
 
+    function disableMain() {
+      if (lastRender) relayToMain({
+        type: 'MAIN_STATE_UPDATE',
+        payload: { ...lastRender, isOwner: false, fen: null, primaryMove: null, primaryPvs: [],
+          arenaMove: null, ponderReply: null, bookCandidates: [], lastQuality: null,
+          learningOverlay: { snapshot: null, hintData: null, missedMoveGhostUci: null, missedMoveGhostFen: null, audioCueEvent: null } },
+      });
+      lastRender = null;
+    }
+
     function disconnect() {
+      disableMain();
       const stale = port;
       port = null;
       try {
@@ -117,6 +109,7 @@ export default defineContentScript({
         connected.onDisconnect.addListener(() => {
           if (port !== connected) return;
           port = null;
+          disableMain();
           scheduleReconnect();
         });
         connected.onMessage.addListener((msg: any) => {
@@ -126,7 +119,8 @@ export default defineContentScript({
             latestState = msg.state as SharedState;
             for (const fn of listeners) fn(latestState);
           }
-          relayToMain(msg);
+          if (msg?.type === 'MAIN_STATE_UPDATE') lastRender = msg.payload;
+          if (MAIN_ACTIONS.has(msg?.type)) relayToMain(msg);
         });
       } catch {
         disconnect();
@@ -138,8 +132,10 @@ export default defineContentScript({
     }
 
     ctx.addEventListener(window, MAIN_TO_ISO_EVENT, (ev: Event) => {
-      const detail = decodeBridgeDetail(ev);
-      if (detail) postMessage(detail);
+      const detail = decodeBridgeDetail<{ type?: string }>(ev);
+      if (detail?.type === 'BOARD_STATE' || detail?.type === 'LOG') {
+        postMessage({ type: 'MAIN_EVENT', detail });
+      }
     });
     ctx.onInvalidated(disconnect);
     connect();
@@ -151,10 +147,24 @@ export default defineContentScript({
       (e) => {
         if (!(e instanceof KeyboardEvent)) return;
         const hk = latestState.config.hotkeys;
-        if (matchesHotkey(e, hk.panic)) {
+        if (e.repeat || e.isComposing) return;
+        if (matchesHotkey(e, 'Alt+Shift+P') || matchesHotkey(e, hk.panic)) {
           e.preventDefault();
           relayToMain({ type: 'PANIC_CLEAR' });
           sendCommand({ type: 'PANIC' });
+          return;
+        }
+        const editable = e.composedPath().some(target => target instanceof HTMLElement &&
+          (target.isContentEditable || target.matches('input, textarea, select')));
+        if (editable) return;
+        if (matchesHotkey(e, hk.toggleLearning ?? 'Alt+L')) {
+          e.preventDefault();
+          sendCommand({ type: 'TOGGLE_LEARNING' });
+          return;
+        }
+        if (matchesHotkey(e, hk.requestHint ?? 'Alt+H')) {
+          e.preventDefault();
+          sendCommand({ type: 'REQUEST_HINT' });
           return;
         }
         if (matchesHotkey(e, hk.toggleHud)) {
@@ -176,7 +186,7 @@ export default defineContentScript({
         }
         if (matchesHotkey(e, hk.refresh)) {
           e.preventDefault();
-          relayToMain({ type: 'REFRESH_BOARD' });
+          sendCommand({ type: 'REFRESH_BOARD' });
         }
       },
       true,

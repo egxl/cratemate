@@ -11,7 +11,7 @@ export interface WasmHash {
   applied: number;
 }
 
-type Resources = { hashMb: number | null; maxMs: number | null };
+type Resources = { hashMb: number | null; maxMs: number | null; multipv?: number };
 
 export interface WasmSearchCallbacks {
   onHash: (hash: WasmHash | null) => void;
@@ -28,12 +28,24 @@ type PendingSearch = {
   cb: WasmSearchCallbacks;
 };
 
+type PvEntry = { depth: number; score: Score; pv: string[] };
+export function selectCompleteWasmPvs(groups: Map<number, Map<number, PvEntry>>, count: number): PvSummary[] {
+  const depths = [...groups.keys()].sort((a, b) => b - a);
+  const complete = depths.find(depth => Array.from({ length: count }, (_, i) => groups.get(depth)?.has(i + 1)).every(Boolean));
+  const depth = complete ?? depths.find(d => groups.get(d)?.has(1));
+  if (depth === undefined) return [];
+  const entries = groups.get(depth)!;
+  return (complete === undefined ? [1] : Array.from({ length: count }, (_, i) => i + 1))
+    .map(multipv => ({ multipv, ...entries.get(multipv)! }));
+}
 export class DirectWasmEngine {
   private hash: WasmHash | null = null;
   private worker: Worker | null = null;
   private ready = false;
   private active = false;
-  private pvs = new Map<number, { depth: number; score: Score; pv: string[] }>();
+  private pvs = new Map<number, Map<number, PvEntry>>();
+  private multipv = 1;
+  private drainTimer: ReturnType<typeof setTimeout> | null = null;
   private currentCallbacks: WasmSearchCallbacks | null = null;
   private currentStrategy: StrategySpec | null = null;
   private pendingSearch: PendingSearch | null = null;
@@ -101,12 +113,17 @@ export class DirectWasmEngine {
       const nps = npsIdx >= 0 ? parseInt(parts[npsIdx + 1], 10) || undefined : undefined;
       if (pv.length === 0) return;
 
-      this.pvs.set(multipv, { depth, score, pv });
+      if (!parts.includes('lowerbound') && !parts.includes('upperbound')) {
+        if (!this.pvs.has(depth)) this.pvs.set(depth, new Map());
+        this.pvs.get(depth)!.set(multipv, { depth, score, pv });
+      }
       this.currentCallbacks.onInfo({ depth, multipv, score, pv, nps });
       return;
     }
     if (trimmed.startsWith('bestmove ')) {
       this.active = false;
+      if (this.drainTimer) clearTimeout(this.drainTimer);
+      this.drainTimer = null;
       const cb = this.currentCallbacks;
       this.currentCallbacks = null;
       if (!cb) {
@@ -114,10 +131,7 @@ export class DirectWasmEngine {
         return;
       }
       const best = trimmed.split(/\s+/)[1] || '';
-      const summaries: PvSummary[] = [...this.pvs.entries()]
-        .sort((a, b) => a[0] - b[0])
-        .map(([multipv, v]) => ({ multipv, depth: v.depth, score: v.score, pv: v.pv }));
-
+      const summaries = selectCompleteWasmPvs(this.pvs, this.multipv);
       let chosen = best;
       const kind = this.currentStrategy?.kind;
       if ((kind === 'worstfish' || kind === 'worst_drawfish' || kind === 'equalizer') && summaries.length > 1) {
@@ -156,6 +170,7 @@ export class DirectWasmEngine {
           ? 8
           : 3;
 
+    this.multipv = Math.max(1, Math.floor(resources.multipv ?? multipv));
     if (this.hash) {
       const { min, max, standard, applied } = this.hash;
       const value = resources.hashMb == null ? standard : Math.max(min, Math.min(max, resources.hashMb));
@@ -165,7 +180,7 @@ export class DirectWasmEngine {
       }
     }
     cb.onHash(this.hash);
-    w.postMessage(`setoption name MultiPV value ${multipv}`);
+    w.postMessage(`setoption name MultiPV value ${this.multipv}`);
     if (strategy.kind === 'elo_capped') {
       w.postMessage('setoption name UCI_LimitStrength value true');
       w.postMessage(`setoption name UCI_Elo value ${Math.min(3190, Math.max(1320, strategy.elo))}`);
@@ -178,7 +193,15 @@ export class DirectWasmEngine {
 
   stop(): void {
     this.pendingSearch = null;
-    if (this.active && this.currentCallbacks) this.worker?.postMessage('stop');
+    if (this.active && this.currentCallbacks) {
+      this.worker?.postMessage('stop');
+      this.drainTimer = setTimeout(() => {
+        const pending = this.pendingSearch;
+        this.dispose();
+        this.pendingSearch = pending;
+        if (pending) this.ensureWorker();
+      }, 1500);
+    }
     // Wait for this search's bestmove before starting the next one.
     this.currentCallbacks = null;
   }
@@ -188,6 +211,8 @@ export class DirectWasmEngine {
   }
 
   dispose(): void {
+    if (this.drainTimer) clearTimeout(this.drainTimer);
+    this.drainTimer = null;
     this.worker?.terminate();
     this.worker = null;
     this.hash = null;
@@ -200,7 +225,8 @@ export class DirectWasmEngine {
 
 export type WasmOffscreenCommand =
   | { target: 'cratemate-offscreen'; type: 'WASM_SEARCH'; searchId: number; fen: string; strategy: StrategySpec; movetimeMs: number; resources: Resources }
-  | { target: 'cratemate-offscreen'; type: 'WASM_STOP' | 'WASM_DISPOSE' };
+  | { target: 'cratemate-offscreen'; type: 'WASM_STOP'; searchId?: number }
+  | { target: 'cratemate-offscreen'; type: 'WASM_DISPOSE' };
 
 export type WasmOffscreenResult = { target: 'cratemate-bg'; searchId: number } & (
   | { type: 'WASM_HASH'; hash: WasmHash | null }
@@ -313,9 +339,12 @@ export class WasmFallbackEngine {
   }
 
   private cancelOffscreen(type: 'WASM_STOP' | 'WASM_DISPOSE'): void {
-    ++this.activeSearchId;
+    const searchId = this.activeSearchId++;
     this.currentCallbacks = null;
-    void browser.runtime.sendMessage({ target: 'cratemate-offscreen', type } satisfies WasmOffscreenCommand)
+    const command: WasmOffscreenCommand = type === 'WASM_STOP'
+      ? { target: 'cratemate-offscreen', type, searchId }
+      : { target: 'cratemate-offscreen', type };
+    void browser.runtime.sendMessage(command)
       .catch(() => { /* The offscreen document may not exist yet. */ });
   }
 

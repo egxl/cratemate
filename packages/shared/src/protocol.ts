@@ -7,6 +7,19 @@ export type Score =
 export type EngineRole = 'primary' | 'arena' | 'ponder';
 export type RecommendationSource = 'engine' | 'book' | 'syzygy' | 'heuristic';
 
+export type BridgeCapability =
+  | 'learning_v1' | 'grade_v1' | 'practice_eval_v1' | 'scoped_stop_v1' | (string & {});
+export type EndgameWdl = 'win' | 'draw' | 'loss' | 'cursed_win' | 'blessed_loss' | 'maybe_win' | 'maybe_loss';
+export type BookStatus = 'hit' | 'miss' | 'unknown';
+export type JobStatusKind = 'skipped' | 'cancelled' | 'unavailable';
+
+export interface EndgameTbInfo {
+  wdl: EndgameWdl;
+  pov: 'stm';
+  dtz?: number;
+  rounded?: boolean;
+}
+
 export type QualityClass =
   | 'brilliant'
   | 'great'
@@ -80,6 +93,7 @@ export type ClientMessage =
       use_syzygy?: boolean;
       premove_mode?: PremoveMode;
       quality_enabled?: boolean;
+      learning_mode?: boolean;
       last_move?: LastMoveInfo;
     }
   | {
@@ -87,13 +101,36 @@ export type ClientMessage =
       threads?: number;
       hash_mb?: number;
       max_movetime_ms?: number;
+      engine_id?: string;
       request_id: number;
       tab_id: number;
       fen: string;
       clocks?: ClockState;
       premove_mode: PremoveMode;
     }
-  | { type: 'stop'; tab_id?: number }
+  | {
+      type: 'grade_move';
+      request_id: number;
+      tab_id: number;
+      fen: string;
+      last_move: LastMoveInfo;
+      history_uci?: string[];
+      clocks?: ClockState;
+      hash_mb?: number;
+      max_movetime_ms?: number;
+    }
+  | {
+      type: 'practice_eval';
+      request_id: number;
+      tab_id: number;
+      fen: string;
+      history_uci?: string[];
+      origin_fen?: string;
+      multipv?: number;
+      max_movetime_ms?: number;
+      hash_mb?: number;
+    }
+  | { type: 'stop'; tab_id?: number; request_id?: number }
   | { type: 'list_engines' };
 
 export interface EngineSummary {
@@ -127,6 +164,7 @@ export type ServerMessage =
       engines: EngineSummary[];
       has_book: boolean;
       has_syzygy: boolean;
+      capabilities?: BridgeCapability[];
     }
   | {
       type: 'engine_info';
@@ -139,6 +177,7 @@ export type ServerMessage =
       nps?: number;
       time_ms?: number;
       pv: string[];
+      is_bound?: boolean;
     }
   | {
       type: 'recommendation';
@@ -168,6 +207,37 @@ export type ServerMessage =
       classification: QualityClass;
       win_prob_loss: number;
       best_uci?: string;
+      request_id?: number;
+      tab_id?: number;
+      prev_fen?: string;
+      /** Post-move side-to-move perspective. */
+      eval_after?: Score;
+      eval_before?: Score;
+      second_before?: Score;
+      depth_before?: number;
+      depth_after?: number;
+      engine_id?: string;
+    }
+  | { type: 'job_status'; request_id: number; tab_id?: number; status: JobStatusKind; reason: string }
+  | {
+      type: 'learning_meta';
+      request_id: number;
+      tab_id?: number;
+      fen: string;
+      book_status: BookStatus;
+      tb?: EndgameTbInfo;
+      opponent_threat_uci?: string;
+      opponent_threat_cp?: number;
+    }
+  | {
+      type: 'practice_result';
+      request_id: number;
+      tab_id?: number;
+      fen: string;
+      engine_id: string;
+      depth: number;
+      lines: PvSummary[];
+      tb?: EndgameTbInfo;
     }
   | { type: 'engines'; engines: EngineSummary[] }
   | { type: 'error'; request_id?: number; code: string; message: string };

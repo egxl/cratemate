@@ -2,6 +2,7 @@ import { DirectWasmEngine } from '../../src/fallback/wasm-engine';
 import type { WasmOffscreenCommand, WasmOffscreenResult } from '../../src/fallback/wasm-engine';
 
 const engine = new DirectWasmEngine();
+let activeSearchId: number | null = null;
 
 function sendResult(result: WasmOffscreenResult): void {
   void browser.runtime.sendMessage(result).catch(() => { /* Background may have restarted. */ });
@@ -14,6 +15,7 @@ browser.runtime.onMessage.addListener((message: unknown, _sender: unknown, sendR
   switch (msg.type) {
     case 'WASM_SEARCH': {
       const { searchId, fen, strategy, movetimeMs } = msg;
+      activeSearchId = searchId;
       const reply = { target: 'cratemate-bg', searchId } as const;
       engine.search(fen, strategy, movetimeMs, msg.resources, {
         onHash: (hash) => sendResult({ ...reply, type: 'WASM_HASH', hash }),
@@ -24,7 +26,10 @@ browser.runtime.onMessage.addListener((message: unknown, _sender: unknown, sendR
       break;
     }
     case 'WASM_STOP':
-      engine.stop();
+      if (msg.searchId === undefined || msg.searchId === activeSearchId) {
+        engine.stop();
+        activeSearchId = null;
+      }
       break;
     case 'WASM_DISPOSE':
       engine.dispose();

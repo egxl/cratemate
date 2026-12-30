@@ -51,9 +51,17 @@ impl PolyglotBook {
         z.0
     }
 
-    pub fn probe(&self, pos: &Chess) -> Result<Option<BookPick>> {
+    pub fn has_legal_entry(&self, pos: &Chess) -> bool {
+        self.try_has_legal_entry(pos).unwrap_or(false)
+    }
+
+    pub(crate) fn try_has_legal_entry(&self, pos: &Chess) -> Result<bool> {
+        Ok(!self.legal_entries(pos)?.is_empty())
+    }
+
+    fn legal_entries(&self, pos: &Chess) -> Result<Vec<BookEntry>> {
         if self.entry_count == 0 {
-            return Ok(None);
+            return Ok(Vec::new());
         }
 
         let target_key = Self::polyglot_hash(pos);
@@ -98,6 +106,11 @@ impl PolyglotBook {
             idx += 1;
         }
 
+        Ok(raw_entries)
+    }
+
+    pub fn probe(&self, pos: &Chess) -> Result<Option<BookPick>> {
+        let mut raw_entries = self.legal_entries(pos)?;
         if raw_entries.is_empty() {
             return Ok(None);
         }
@@ -195,9 +208,25 @@ mod tests {
         tmp.flush().unwrap();
 
         let book = PolyglotBook::open(tmp.path()).unwrap();
+        assert!(book.has_legal_entry(&Chess::default()));
         let pick = book.probe(&Chess::default()).unwrap().unwrap();
         assert_eq!(pick.uci, "e2e4");
         assert_eq!(pick.candidates.len(), 1);
         assert!((pick.candidates[0].probability - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn membership_rejects_illegal_entries_even_with_positive_weights() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        let pos = Chess::default();
+        let illegal_e2e5: u16 = 4 | (4 << 3) | (4 << 6) | (1 << 9);
+        tmp.write_all(&PolyglotBook::polyglot_hash(&pos).to_be_bytes())
+            .unwrap();
+        tmp.write_all(&illegal_e2e5.to_be_bytes()).unwrap();
+        tmp.write_all(&[0, 10, 0, 0, 0, 0]).unwrap();
+        tmp.flush().unwrap();
+        let book = PolyglotBook::open(tmp.path()).unwrap();
+        assert!(!book.has_legal_entry(&pos));
+        assert!(book.probe(&pos).unwrap().is_none());
     }
 }

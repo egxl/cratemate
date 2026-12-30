@@ -1,35 +1,11 @@
 import { render } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { DEFAULT_CONFIG, type CratemateConfig } from '@cratemate/shared';
+import { type CratemateConfig } from '@cratemate/shared';
 import { App, CratemateBrand } from '../../src/ui/App';
-import type { SharedState, UiCommand } from '../../src/ui/messages';
+import { createInitialSharedState, type SharedState, type UiCommand } from '../../src/ui/messages';
 import '../../src/ui/styles.css';
 
-const INITIAL_STATE: SharedState = {
-  config: DEFAULT_CONFIG,
-  backend: 'offline',
-  bridgeConnected: false,
-  engines: [],
-  hasBook: false,
-  hasSyzygy: false,
-  activeTabId: null,
-  pinnedTabId: null,
-  connectedTabs: [],
-  fen: null,
-  turn: 'w',
-  timeControl: 'rapid',
-  primaryPvs: [],
-  primaryMove: null,
-  primaryScore: null,
-  arenaMove: null,
-  arenaScore: null,
-  ponderReply: null,
-  premoveApproved: false,
-  premoveReason: null,
-  bookCandidates: [],
-  lastQuality: null,
-  logs: [],
-};
+const INITIAL_STATE: SharedState = createInitialSharedState();
 
 type RuntimePort = ReturnType<typeof browser.runtime.connect>;
 

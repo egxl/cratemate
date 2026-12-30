@@ -4,7 +4,7 @@
 import type { DecodedMove, PuzzleTimeMode } from '@cratemate/shared';
 import type { InterceptedPuzzle } from './network-hook';
 import { getBoardElement } from './board-adapter';
-import { dispatchHumanizedMove } from './pointer-driver';
+import { abortActiveMoves, dispatchHumanizedMove, getMoveGeneration } from './pointer-driver';
 
 const MAX_BUFFERED_PUZZLES = 15;
 const DEFAULT_PUZZLE_API_ORIGIN = 'https://api.chess.com';
@@ -69,6 +69,13 @@ export class PuzzleSolver {
   private queue: InterceptedPuzzle[] = [];
   private lastPlayedKey: string | null = null;
   private busy = false;
+  private enabled = false;
+  private controller = new AbortController();
+  cancel(): void {
+    this.controller.abort();
+    this.controller = new AbortController();
+    abortActiveMoves();
+  }
 
   buffer(puzzles: InterceptedPuzzle[]): void {
     for (const p of puzzles) {
@@ -95,7 +102,10 @@ export class PuzzleSolver {
   }
 
   async tick(enabled: boolean): Promise<void> {
-    if (!enabled || this.busy || !window.location.pathname.startsWith('/puzzles')) return;
+    if (!enabled) { if (this.enabled) this.cancel(); this.enabled = false; return; }
+    this.enabled = true;
+    if (this.busy || !window.location.pathname.startsWith('/puzzles')) return;
+    const generation = getMoveGeneration();
     const board = getBoardElement();
     if (!board?.game) return;
     if (board.game.isAnimating?.() || board.game.isDragging?.()) return;
@@ -154,7 +164,7 @@ export class PuzzleSolver {
     try {
       const uci = `${mv.from}${mv.to}${mv.promotion ?? ''}`;
       const moved = await dispatchHumanizedMove(uci, false);
-      if (moved) {
+      if (generation === getMoveGeneration() && moved) {
         this.lastPlayedKey = playKey;
       }
     } finally {
@@ -180,14 +190,20 @@ export class PuzzleSolver {
     }
 
     const origin = apiOrigin || DEFAULT_PUZZLE_API_ORIGIN;
+    const signal = this.controller.signal;
+    const generation = getMoveGeneration();
+    if (signal.aborted) return;
     try {
       await fetch(`${origin}/rpc/chesscom.puzzles.v1.PuzzleService/SubmitRatedSolution`, {
+        signal,
         method: 'POST',
         credentials: 'include',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
         body: JSON.stringify({ legacyPuzzleId: puzzleId, moves, attemptDuration }),
       });
+      if (signal.aborted || generation !== getMoveGeneration()) return;
       await fetch(`${origin}/rpc/chesscom.puzzles.v1.PuzzleService/GetNextRated`, {
+        signal,
         method: 'POST',
         credentials: 'include',
         headers: { 'content-type': 'application/json', accept: 'application/json' },

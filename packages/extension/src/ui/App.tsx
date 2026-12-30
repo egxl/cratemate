@@ -1,5 +1,6 @@
+import extensionPackage from '../../package.json';
 import { EngineResources } from './EngineResources';
-import { useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   TIME_CONTROL_PROFILES,
   formatScore,
@@ -13,8 +14,38 @@ import {
 } from '@cratemate/shared';
 import type { EngineBackend, SharedState, UiCommand } from './messages';
 import { EvalBar } from './EvalBar';
+import { LiveCoachStrip, type DrillLaunchRequest } from './LiveCoachStrip';
+import { LearnTab } from './LearnTab';
+import { DrillsTab } from './DrillsTab';
 
-type TabId = 'engines' | 'play' | 'visuals' | 'puzzles' | 'arena';
+export type TabId = 'learn' | 'drills' | 'engines' | 'play' | 'visuals' | 'puzzles' | 'arena';
+
+const LEARNING_TABS: TabId[] = ['learn', 'drills', 'engines', 'visuals'];
+const NORMAL_TABS: TabId[] = ['engines', 'play', 'visuals', 'puzzles', 'arena'];
+
+const TAB_LABELS: Record<TabId, string> = {
+  learn: 'Learn',
+  drills: 'Drills',
+  engines: 'Engines',
+  play: 'Play',
+  visuals: 'Visuals',
+  puzzles: 'Puzzles',
+  arena: 'Arena',
+};
+
+export function getVisibleTabs(learningMode: boolean): TabId[] {
+  return learningMode ? [...LEARNING_TABS] : [...NORMAL_TABS];
+}
+
+export function resolveActiveTab(currentTab: TabId, learningMode: boolean): TabId {
+  const visible = getVisibleTabs(learningMode);
+  if (visible.includes(currentTab)) return currentTab;
+  return learningMode ? 'learn' : 'engines';
+}
+
+export function shouldMaskLiveLines(state: Pick<SharedState, 'learning'>): boolean {
+  return state.learning.effectiveMode.maskSolutions && state.learning.hintStep < 3;
+}
 
 interface Props {
   state: SharedState;
@@ -99,9 +130,25 @@ export function CratemateBrand({ backend }: { backend: EngineBackend }) {
 }
 
 export function App({ state, variant, onCommand, onHudDragStart, onResetHudPosition }: Props) {
-  const [tab, setTab] = useState<TabId>('engines');
   const cfg = state.config;
+  const [tab, setTab] = useState<TabId>(() => (cfg.learningMode ? 'learn' : 'engines'));
+  const prevLearningMode = useRef(cfg.learningMode);
   const update = (patch: Partial<CratemateConfig>) => onCommand({ type: 'UPDATE_CONFIG', patch });
+
+  useEffect(() => {
+    const wasLearning = prevLearningMode.current;
+    prevLearningMode.current = cfg.learningMode;
+    if (!wasLearning && cfg.learningMode) {
+      setTab('learn');
+    } else if (wasLearning && !cfg.learningMode) {
+      setTab((cur) => resolveActiveTab(cur, false));
+    }
+  }, [cfg.learningMode]);
+
+  const handleLaunchDrill = (req: DrillLaunchRequest) => {
+    onCommand({ type: 'START_EXERCISE', ...req });
+    setTab('drills');
+  };
 
   if (variant === 'hud' && cfg.hudCollapsed) {
     return (
@@ -116,6 +163,14 @@ export function App({ state, variant, onCommand, onHudDragStart, onResetHudPosit
       </button>
     );
   }
+
+  const visibleTabs = getVisibleTabs(cfg.learningMode);
+  const activeTab = resolveActiveTab(tab, cfg.learningMode);
+  const maskLiveLines = shouldMaskLiveLines(state);
+  const hudExpandedClass =
+    variant === 'hud' && cfg.learningHudExpandedForDrills && activeTab === 'drills'
+      ? ' expanded-drill'
+      : '';
 
   const recommendedProfile = TIME_CONTROL_PROFILES[state.timeControl];
   const isRecommendedDelay =
@@ -133,13 +188,20 @@ export function App({ state, variant, onCommand, onHudDragStart, onResetHudPosit
       : '#fcd34d';
 
   return (
-    <div class={`cm-panel ${variant}`}>
+    <div class={`cm-panel ${variant}${hudExpandedClass}`}>
       <div class={`cm-header ${variant === 'hud' ? 'cm-hud-drag-handle' : ''}`} onPointerDown={variant === 'hud' ? onHudDragStart : undefined}>
         <CratemateBrand backend={state.backend} />
         <div style={{ display: 'flex', gap: '4px' }}>
           <button
+            class={`cm-icon-btn ${cfg.learningMode ? 'active' : ''}`}
+            onClick={() => onCommand({ type: 'TOGGLE_LEARNING' })}
+            title="Toggle Learning Mode (Alt+L)"
+          >
+            Learn
+          </button>
+          <button
             class={`cm-icon-btn ${cfg.legitMode ? 'active' : 'danger'}`}
-            onClick={() => (cfg.legitMode ? update({ legitMode: false }) : onCommand({ type: 'PANIC' }))}
+            onClick={() => onCommand({ type: cfg.legitMode ? 'EXIT_LEGIT' : 'PANIC' })}
             title="Panic / Legit Mode (Alt+Shift+P)"
           >
             {cfg.legitMode ? 'Legit' : 'Panic'}
@@ -163,6 +225,10 @@ export function App({ state, variant, onCommand, onHudDragStart, onResetHudPosit
         <div class="cm-sidepanel-eval-sticky">
           <EvalBar score={state.primaryScore} turn={state.turn} orientation="horizontal" />
         </div>
+      )}
+
+      {cfg.learningMode && !cfg.legitMode && (
+        <LiveCoachStrip state={state} onCommand={onCommand} onLaunchDrill={handleLaunchDrill} />
       )}
 
       {state.connectedTabs.length > 1 && (
@@ -190,27 +256,27 @@ export function App({ state, variant, onCommand, onHudDragStart, onResetHudPosit
       )}
 
       <div class="cm-tabs">
-        {(
-          [
-            ['engines', 'Engines'],
-            ['play', 'Play'],
-            ['visuals', 'Visuals'],
-            ['puzzles', 'Puzzles'],
-            ['arena', 'Arena'],
-          ] as Array<[TabId, string]>
-        ).map(([id, label]) => (
+        {visibleTabs.map((id) => (
           <button
             key={id}
-            class={`cm-tab ${tab === id ? 'active' : ''}`}
+            class={`cm-tab ${activeTab === id ? 'active' : ''}`}
             onClick={() => setTab(id)}
           >
-            {label}
+            {TAB_LABELS[id]}
           </button>
         ))}
       </div>
 
       <div class="cm-body">
-        {tab === 'engines' && (
+        {activeTab === 'learn' && (
+          <LearnTab state={state} onCommand={onCommand} onLaunchDrill={handleLaunchDrill} />
+        )}
+
+        {activeTab === 'drills' && (
+          <DrillsTab state={state} variant={variant} onCommand={onCommand} />
+        )}
+
+        {activeTab === 'engines' && (
           <>
             <div class="cm-group">
               <div class="cm-group-title">Primary Engine & Strategy</div>
@@ -399,7 +465,11 @@ export function App({ state, variant, onCommand, onHudDragStart, onResetHudPosit
                 Live Lines ({state.timeControl.toUpperCase()})
               </div>
               <div class="cm-pv">
-                {state.primaryPvs.length === 0 ? (
+                {maskLiveLines ? (
+                  <div class="cm-hint" style={{ marginTop: 0 }}>
+                    Move lines hidden in Learning Mode — press Alt+H for a progressive hint
+                  </div>
+                ) : state.primaryPvs.length === 0 ? (
                   <div style={{ color: '#98a2b3' }}>
                     {state.primaryMove ? `Best move: ${state.primaryMove}` : 'Waiting for position...'}
                   </div>
@@ -440,7 +510,7 @@ export function App({ state, variant, onCommand, onHudDragStart, onResetHudPosit
           </>
         )}
 
-        {tab === 'play' && (
+        {activeTab === 'play' && (
           <>
             <div class="cm-group">
               <div class="cm-group-title">Humanized Automove</div>
@@ -638,7 +708,7 @@ export function App({ state, variant, onCommand, onHudDragStart, onResetHudPosit
           </>
         )}
 
-        {tab === 'visuals' && (
+        {activeTab === 'visuals' && (
           <>
             <div class="cm-group">
               <div class="cm-group-title">Interface</div>
@@ -797,7 +867,7 @@ export function App({ state, variant, onCommand, onHudDragStart, onResetHudPosit
           </>
         )}
 
-        {tab === 'puzzles' && (
+        {activeTab === 'puzzles' && (
           <>
             <div class="cm-group">
               <div class="cm-group-title">Puzzle Solver</div>
@@ -851,7 +921,7 @@ export function App({ state, variant, onCommand, onHudDragStart, onResetHudPosit
           </>
         )}
 
-        {tab === 'arena' && (
+        {activeTab === 'arena' && (
           <>
             <div class="cm-group">
               <div class="cm-group-title">Multi-Engine Arena Comparison</div>
@@ -933,8 +1003,12 @@ export function App({ state, variant, onCommand, onHudDragStart, onResetHudPosit
       </div>
 
       <div class="cm-footer">
-        <span>{variant === 'sidepanel' ? 'Side Panel • Panic: Alt+Shift+P' : 'HUD: Alt+K • Panic: Alt+Shift+P'}</span>
-        <span>v0.3.1</span>
+        <span>
+          {variant === 'sidepanel'
+            ? 'Learn: Alt+L • Hint: Alt+H • Panic: Alt+Shift+P'
+            : 'HUD: Alt+K • Learn: Alt+L • Hint: Alt+H'}
+        </span>
+        <span>v{extensionPackage.version}</span>
       </div>
     </div>
   );

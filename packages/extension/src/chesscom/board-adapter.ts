@@ -47,6 +47,10 @@ export interface ChesscomBoardElement extends HTMLElement {
 }
 
 export interface BoardSnapshot extends BoardStatePayload {
+  gameId: string;
+  boardInstanceId: string;
+  eventKind: 'move' | 'load' | 'reset' | 'navigation' | 'flip' | 'sync';
+  historyFingerprint: string;
   flipped: boolean;
   pathname: string;
   legalMoves: ChesscomLegalMove[];
@@ -149,6 +153,23 @@ function readClocksFromDomOrGame(
   return { clocks: null, baseTimeMs, incMs };
 }
 
+let nextBoardId = 0;
+const identities = new WeakMap<ChesscomBoardElement, { boardId: string; gameId: string; header: string }>();
+function identity(board: ChesscomBoardElement) {
+  const headers = board.game?.getHeaders?.() ?? {};
+  const header = [headers.GameId, headers.GameID, headers.Site, window.location.pathname].filter(Boolean).join('|');
+  let id = identities.get(board);
+  if (!id) {
+    const boardId = `board-${++nextBoardId}`;
+    id = { boardId, gameId: `${boardId}-game-1`, header };
+    identities.set(board, id);
+  } else if (id.header !== header) {
+    id.header = header;
+    id.gameId = `${id.boardId}-game-${++nextBoardId}`;
+  }
+  return id;
+}
+
 export function readBoardSnapshot(board: ChesscomBoardElement | null): BoardSnapshot | null {
   if (!board?.game) return null;
   const fen = board.game.getFEN();
@@ -184,7 +205,12 @@ export function readBoardSnapshot(board: ChesscomBoardElement | null): BoardSnap
     legalMoves = [];
   }
 
+  const id = identity(board);
   return {
+    gameId: id.gameId,
+    boardInstanceId: id.boardId,
+    eventKind: 'sync',
+    historyFingerprint: JSON.stringify(historyUci),
     fen,
     turn,
     playingAs,
@@ -212,7 +238,8 @@ export class BoardWatcher {
   private attachedBoard: ChesscomBoardElement | null = null;
   private observer: MutationObserver | null = null;
   private driftTimer: number | null = null;
-  private readonly boundEmit = () => this.emitIfChanged();
+  private readonly handlers = new Map<string, () => void>();
+  private lastSnapshot: BoardSnapshot | null = null;
 
   constructor(private readonly onChange: (snapshot: BoardSnapshot, prevFen: string | null) => void) {}
 
@@ -251,12 +278,15 @@ export class BoardWatcher {
     if (this.attachedBoard?.game?.off) {
       for (const evt of BOARD_EVENTS) {
         try {
-          this.attachedBoard.game.off(evt, this.boundEmit);
+          const handler = this.handlers.get(evt);
+          if (handler) this.attachedBoard.game.off(evt, handler);
         } catch {
           // Ignore unsupported events.
         }
       }
     }
+    this.handlers.clear();
+    this.lastSnapshot = null;
     this.attachedBoard = null;
     this.prevFen = null;
     this.lastKey = '';
@@ -271,23 +301,38 @@ export class BoardWatcher {
     if (board.game.on) {
       for (const evt of BOARD_EVENTS) {
         try {
-          board.game.on(evt, this.boundEmit);
+          const handler = () => {
+            if (evt === 'Reset' || evt === 'ResetGame' || evt === 'Create') {
+              const id = identity(board);
+              id.gameId = `${id.boardId}-game-${++nextBoardId}`;
+            }
+            const kind = evt === 'Move' ? 'move' : evt === 'Load' ? 'load'
+              : ['Reset', 'ResetGame', 'Create'].includes(evt) ? 'reset'
+              : ['Undo', 'SelectNode', 'MoveForward', 'MoveBackward'].includes(evt) ? 'navigation' : 'sync';
+            this.emitIfChanged(kind);
+          };
+          this.handlers.set(evt, handler);
+          board.game.on(evt, handler);
         } catch {
           // Ignore unsupported events.
         }
       }
     }
-    this.emitIfChanged();
+    this.emitIfChanged('load');
   }
 
-  private emitIfChanged(): void {
+  private emitIfChanged(kind: BoardSnapshot['eventKind'] = 'sync'): void {
     const snap = readBoardSnapshot(this.attachedBoard);
     if (!snap) return;
-    const key = [snap.fen, snap.gameOver, snap.flipped, snap.pathname, snap.boardMode, snap.playingAs].join('|');
-    if (key === this.lastKey) return;
+    if (this.lastSnapshot && snap.flipped !== this.lastSnapshot.flipped && kind === 'sync') kind = 'flip';
+    if (this.lastSnapshot && snap.gameId !== this.lastSnapshot.gameId && kind === 'sync') kind = 'reset';
+    snap.eventKind = kind;
+    const key = [snap.fen, snap.gameOver, snap.flipped, snap.pathname, snap.boardMode, snap.playingAs, snap.gameId, snap.historyFingerprint].join('|');
+    if (key === this.lastKey && kind !== 'reset' && kind !== 'navigation' && kind !== 'move' && kind !== 'load') return;
     const prev = snap.prevFen ?? (snap.plyCount > 0 ? this.prevFen : null);
     this.prevFen = snap.fen;
     this.lastKey = key;
+    this.lastSnapshot = snap;
     this.onChange(snap, prev);
   }
 }

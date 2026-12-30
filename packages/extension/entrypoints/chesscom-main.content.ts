@@ -1,4 +1,6 @@
-import { DEFAULT_CONFIG, type CratemateConfig } from '@cratemate/shared';
+import { DEFAULT_CONFIG } from '@cratemate/shared';
+import { LearningAudioCues } from '../src/chesscom/audio-cues';
+import { BoardInspector, type BoardInspection } from '../src/chesscom/board-inspector';
 import { AutoQueue } from '../src/chesscom/autoqueue';
 import { BoardWatcher, getBoardElement, readBoardSnapshot } from '../src/chesscom/board-adapter';
 import { forceBotDraw, forceBotScholarsMate } from '../src/chesscom/exploits';
@@ -6,7 +8,8 @@ import { pickLocalCccp, pickLocalRandom } from '../src/chesscom/local-strategies
 import { installNetworkHook } from '../src/chesscom/network-hook';
 import { BoardOverlay, type OverlayState } from '../src/chesscom/overlay-svg';
 import {
-  cancelQueuedPremove,
+  abortActiveMoves,
+  cancelExtensionPremove,
   computeHumanDelayMs,
   dispatchHumanizedMove,
   dispatchPremove,
@@ -19,7 +22,7 @@ import {
   ISO_TO_MAIN_EVENT,
   MAIN_TO_ISO_EVENT,
   type BoardStatePayload,
-  type SharedState,
+  type MainRenderPayload,
 } from '../src/ui/messages';
 
 export default defineContentScript({
@@ -27,19 +30,51 @@ export default defineContentScript({
   world: 'MAIN',
   runAt: 'document_start',
   main() {
-    let config: CratemateConfig = { ...DEFAULT_CONFIG };
-    let lastState: SharedState | null = null;
+    let config: MainRenderPayload['config'] & { legitMode: boolean } = { ...DEFAULT_CONFIG };
+    let lastState: MainRenderPayload | null = null;
+    let panicPending = false;
     let lastCalcStartMs = performance.now();
     let hasActivePremove = false;
     let pendingPremove: Promise<boolean> | null = null;
     let pendingMoveTimer: number | null = null;
     let movingFen: string | null = null;
     let lastRecommendedFen: string | null = null;
-    let isOwner = true;
+    let isOwner = false;
+    const documentId = crypto.randomUUID();
+    const automationLocked = () => !isOwner || panicPending || !lastState || lastState.effectiveMode.automationLocked;
 
     const overlay = new BoardOverlay();
     const puzzleSolver = new PuzzleSolver();
     const autoQueue = new AutoQueue();
+    const audioCues = new LearningAudioCues();
+    let inspection: BoardInspection | null = null;
+    let coordinateFlash: string | null = null;
+    let flashTimer: number | undefined;
+    const inspector = new BoardInspector(next => {
+      const selected = next.selectedSq !== inspection?.selectedSq ? next.selectedSq : null;
+      inspection = next;
+      if (selected && config.learningCoordinateTrainer) {
+        coordinateFlash = selected;
+        window.clearTimeout(flashTimer);
+        flashTimer = window.setTimeout(() => {
+          coordinateFlash = null;
+          renderCurrentOverlay();
+        }, 750);
+      }
+      renderCurrentOverlay();
+    });
+    const updateInspector = () => {
+      const board = getBoardElement();
+      const snap = readBoardSnapshot(board);
+      if (!panicPending && isOwner && lastState?.effectiveMode.learningFeaturesActive && board && snap &&
+        (config.learningDestinationSee || config.learningHoverInspector ||
+          config.learningSoleDefenderWarning || config.learningCoordinateTrainer)) {
+        inspector.attach(board, snap.fen, snap.flipped);
+      } else {
+        inspector.detach();
+        coordinateFlash = null;
+      }
+    };
 
     const cancelPendingMove = () => {
       if (pendingMoveTimer === null) return;
@@ -49,8 +84,18 @@ export default defineContentScript({
 
     const clearPremove = () => {
       pendingPremove = null;
-      if (hasActivePremove) cancelQueuedPremove();
+      if (hasActivePremove) cancelExtensionPremove();
       hasActivePremove = false;
+    };
+
+    const cancelAutomation = () => {
+      cancelPendingMove();
+      abortActiveMoves();
+      puzzleSolver.cancel();
+      clearPremove();
+      cancelExtensionPremove();
+      autoQueue.cancel();
+      movingFen = null;
     };
 
     const emitToIso = (detail: Record<string, unknown>) => {
@@ -59,9 +104,12 @@ export default defineContentScript({
 
     const renderCurrentOverlay = () => {
       const board = getBoardElement();
-      if (!board?.game) return;
+      if (!board?.game) {
+        overlay.detach();
+        return;
+      }
       overlay.attach(board);
-      if (config.legitMode) {
+      if (config.legitMode || panicPending) {
         overlay.hide();
         return;
       }
@@ -74,6 +122,12 @@ export default defineContentScript({
 
       const overlayState: OverlayState = {
         flipped: snap.flipped,
+        currentFen: snap.fen,
+        allowSolutionArrows: !lastState.effectiveMode.maskSolutions,
+        learningOverlay: lastState.learningOverlay,
+        learningConfig: config,
+        inspection,
+        coordinateFlash,
         primaryColor: config.primaryArrowColor,
         arenaColor: config.arenaArrowColor,
         ponderColor: config.ponderArrowColor,
@@ -101,7 +155,7 @@ export default defineContentScript({
     };
 
     installNetworkHook((puzzles) => {
-      if (config.puzzleMode && !config.legitMode) {
+      if (config.puzzleMode && !automationLocked()) {
         puzzleSolver.enqueue(puzzles, config.puzzleApiMode, config.puzzleTimeMode);
         emitToIso({ type: 'LOG', level: 'info', message: `Intercepted ${puzzles.length} puzzle(s)` });
       } else {
@@ -130,22 +184,27 @@ export default defineContentScript({
           plyCount: snap.plyCount,
           legalMoveCount: snap.legalMoves.length,
           historyUci: snap.historyUci,
+          gameId: `${documentId}:${snap.gameId}`,
+          boardInstanceId: snap.boardInstanceId,
+          eventKind: snap.eventKind,
+          historyFingerprint: snap.historyFingerprint,
         } satisfies BoardStatePayload,
       });
+      updateInspector();
       renderCurrentOverlay();
       autoQueue.update(
-        config.autoQueue,
+        config.autoQueue && !automationLocked(),
         snap.gameOver,
         snap.boardMode,
         config.autoQueueDelaySeconds,
         config.puzzleMode,
-        config.legitMode,
+        automationLocked(),
       );
-      void puzzleSolver.tick(config.puzzleMode && !config.legitMode);
+      void puzzleSolver.tick(config.puzzleMode && !automationLocked());
     });
 
     const canAutoMove = (snap: BoardStatePayload, targetFen?: string) =>
-      isOwner && config.autoMove && !config.legitMode && !config.puzzleMode &&
+      !automationLocked() && config.autoMove && !config.puzzleMode &&
       !snap.gameOver && snap.boardMode !== 'passive-observing' && snap.boardMode !== 'observing' &&
       (targetFen === undefined || snap.fen === targetFen);
 
@@ -170,7 +229,7 @@ export default defineContentScript({
         if (!latest || !canAutoMove(latest, snap.fen)) return;
         movingFen = snap.fen;
         try {
-          if (await dispatchHumanizedMove(uciMove, config.autoMoveMaxMs === 0)) {
+          if (await dispatchHumanizedMove(uciMove, config.autoMoveMaxMs === 0) && !automationLocked()) {
             lastRecommendedFen = snap.fen;
           }
         } finally {
@@ -189,36 +248,37 @@ export default defineContentScript({
           renderCurrentOverlay();
           break;
         }
-        case 'STATE_UPDATE': {
-          const prevAutoMove = config.autoMove;
+        case 'MAIN_STATE_UPDATE': {
+          const next = detail.payload as MainRenderPayload | undefined;
+          if (!next?.config || !next.effectiveMode || !next.learningOverlay) return;
           const prevPuzzleMode = config.puzzleMode;
-          const analysisCleared = lastState?.primaryMove && !detail.state.primaryMove;
-          lastState = detail.state as SharedState;
-          config = lastState.config;
-          isOwner = detail.isOwner !== false;
-          const currentBoard = config.autoQueue && !config.legitMode && !config.puzzleMode
-            ? readBoardSnapshot(getBoardElement()) : null;
-          if (currentBoard) {
-            autoQueue.update(config.autoQueue, currentBoard.gameOver, currentBoard.boardMode, config.autoQueueDelaySeconds, config.puzzleMode, config.legitMode);
-          } else {
-            autoQueue.reset();
+          const wasLocked = automationLocked();
+          const lostOwnership = isOwner && !next.isOwner;
+          const analysisCleared = lastState?.primaryMove && !next.primaryMove;
+          lastState = next;
+          config = { ...next.config, legitMode: next.legitMode };
+          isOwner = next.isOwner;
+          if (next.legitMode) panicPending = false;
+          if ((!wasLocked && automationLocked()) || lostOwnership) cancelAutomation();
+          if (analysisCleared || !config.autoMove || config.puzzleMode) cancelPendingMove();
+          if (config.premoveMode === 'off') clearPremove();
+          if (automationLocked() || !config.autoQueue || config.puzzleMode) autoQueue.reset();
+          else {
+            const board = readBoardSnapshot(getBoardElement());
+            if (board) autoQueue.update(config.autoQueue, board.gameOver, board.boardMode,
+              config.autoQueueDelaySeconds, config.puzzleMode, automationLocked());
           }
-          if (analysisCleared || !isOwner || config.legitMode || !config.autoMove || config.puzzleMode) {
-            cancelPendingMove();
+          if (!automationLocked() && (!prevPuzzleMode || wasLocked) && config.puzzleMode) {
+            void puzzleSolver.tick(true);
           }
-          if (!isOwner || config.legitMode || config.premoveMode === 'off') clearPremove();
-          if (config.legitMode) {
-            overlay.hide();
-          } else {
-            renderCurrentOverlay();
-            if (!prevAutoMove && config.autoMove) {
-              lastRecommendedFen = null;
-              if (lastState.primaryMove && lastState.fen) {
-                handleRecommendation(lastState.primaryMove, lastState.fen);
-              }
-            }
-            if (!prevPuzzleMode && config.puzzleMode) void puzzleSolver.tick(true);
+          if (!next.effectiveMode.learningFeaturesActive || !isOwner || panicPending || !config.learningAudioCues) {
+            audioCues.silence();
+          } else if (next.learningOverlay.audioCueEvent) {
+            const { kind, dedupeKey } = next.learningOverlay.audioCueEvent;
+            audioCues.play(kind, dedupeKey, config.learningAudioCues, config.learningAudioVolume);
           }
+          updateInspector();
+          renderCurrentOverlay();
           break;
         }
         case 'RECOMMENDATION': {
@@ -226,6 +286,7 @@ export default defineContentScript({
           break;
         }
         case 'LOCAL_STRATEGY': {
+          if (automationLocked()) return;
           const snap = readBoardSnapshot(getBoardElement());
           if (!snap || (detail.fen !== undefined && detail.fen !== snap.fen)) return;
           const mv =
@@ -240,7 +301,7 @@ export default defineContentScript({
         }
         case 'PREMOVE_VERDICT': {
           renderCurrentOverlay();
-          if (!isOwner || config.legitMode || config.premoveMode === 'off') return;
+          if (automationLocked() || config.premoveMode === 'off') return;
           const snap = readBoardSnapshot(getBoardElement());
           if (!snap || snap.gameOver || snap.boardMode !== 'playing') return;
           if (detail.fen !== undefined && detail.fen !== snap.fen) return;
@@ -257,10 +318,10 @@ export default defineContentScript({
             const dispatch = dispatchPremove(String(detail.replyMove), snap.fen);
             pendingPremove = dispatch;
             void dispatch.then((queued) => {
-              if (pendingPremove !== dispatch) {
+              if (automationLocked() || pendingPremove !== dispatch) {
                 // Panic or a denial may arrive while the pointer is still moving.
                 if (queued && !pendingPremove && !hasActivePremove && getBoardElement()?.game?.getFEN() === snap.fen) {
-                  cancelQueuedPremove();
+                  cancelExtensionPremove();
                 }
                 return;
               }
@@ -272,17 +333,14 @@ export default defineContentScript({
           }
           break;
         }
-        case 'MOVE_QUALITY': {
-          renderCurrentOverlay();
-          break;
-        }
         case 'CLEAR_OVERLAY':
         case 'PANIC_CLEAR': {
           overlay.clear();
           if (detail.type === 'PANIC_CLEAR') {
-            cancelPendingMove();
-            clearPremove();
-            autoQueue.cancel();
+            panicPending = true;
+            cancelAutomation();
+            audioCues.silence();
+            updateInspector();
             overlay.hide();
           }
           break;
@@ -293,6 +351,8 @@ export default defineContentScript({
           break;
         }
         case 'EXPLOIT': {
+          if (automationLocked()) return;
+          if (detail.action !== 'scholars_mate' && detail.action !== 'force_draw') return;
           const res =
             detail.action === 'scholars_mate' ? forceBotScholarsMate() : forceBotDraw();
           emitToIso({

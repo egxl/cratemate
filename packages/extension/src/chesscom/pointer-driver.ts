@@ -119,6 +119,11 @@ export function computeHumanDelayMs(
   return Math.max(0, Math.round(remaining));
 }
 
+let moveGeneration = 0;
+let extensionOwnedPremove: ChesscomBoardElement | null = null;
+export function getMoveGeneration(): number { return moveGeneration; }
+export function abortActiveMoves(): void { moveGeneration++; }
+
 const sleep = (ms: number) => new Promise<void>((res) => (ms <= 0 ? res() : setTimeout(res, ms)));
 
 function pointer(target: Element, type: string, pt: Point, buttons: number): void {
@@ -136,15 +141,19 @@ function pointer(target: Element, type: string, pt: Point, buttons: number): voi
   }));
 }
 
-async function tap(target: Element, point: Point): Promise<void> {
+async function tap(target: Element, point: Point, generation: number): Promise<void> {
+  if (generation !== moveGeneration) return;
   pointer(target, 'pointerdown', point, 1);
   await sleep(20);
+  if (generation !== moveGeneration) return;
   pointer(target, 'pointerup', point, 0);
 }
 
-async function instantDrag(board: ChesscomBoardElement, from: Point, to: Point): Promise<void> {
+async function instantDrag(board: ChesscomBoardElement, from: Point, to: Point, generation: number): Promise<void> {
+  if (generation !== moveGeneration) return;
   pointer(board, 'pointerdown', from, 1);
   await sleep(20);
+  if (generation !== moveGeneration) return;
   pointer(board, 'pointermove', to, 1);
   pointer(board, 'pointerup', to, 0);
 }
@@ -157,6 +166,7 @@ async function clickPromotionPiece(
   game: BoardGame,
   fenBefore: string,
   visibleOnly = false,
+  generation = moveGeneration,
 ): Promise<void> {
   const p = pieceChar.toLowerCase();
   const visible = '.promotion-window.promotion-window--visible';
@@ -172,13 +182,13 @@ async function clickPromotionPiece(
   }
 
   for (let attempt = 0; attempt < 10; attempt++) {
-    if (game.getFEN() !== fenBefore) return;
+    if (generation !== moveGeneration || game.getFEN() !== fenBefore) return;
     for (const selector of selectors) {
       const el = document.querySelector(selector);
       if (!el) continue;
       const rect = el.getBoundingClientRect();
       if (!rect.width || !rect.height) continue;
-      await tap(el, { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });
+      await tap(el, { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }, generation);
       return;
     }
     await sleep(25);
@@ -205,6 +215,7 @@ function resolveUciForBoard(board: ChesscomBoardElement, uciMove: string): strin
 const validUci = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
 
 export async function dispatchHumanizedMove(uciMove: string, instant = false): Promise<boolean> {
+  const generation = moveGeneration;
   const board = getBoardElement();
   if (!board?.game || !validUci.test(uciMove)) return false;
   const game = board.game;
@@ -212,6 +223,7 @@ export async function dispatchHumanizedMove(uciMove: string, instant = false): P
   const fenBefore = game.getFEN();
   for (let waited = 0; waited < 350 && game.isAnimating?.(); waited += 25) {
     await sleep(25);
+    if (generation !== moveGeneration) return false;
     if (game.isDragging?.() || game.getFEN() !== fenBefore || !board.isConnected) return false;
   }
 
@@ -233,38 +245,50 @@ export async function dispatchHumanizedMove(uciMove: string, instant = false): P
   if (!from || !to) return false;
 
   if (instant) {
-    await instantDrag(board, from, to);
+    await instantDrag(board, from, to, generation);
+    if (generation !== moveGeneration) return false;
   } else {
     const steps = 6 + Math.floor(Math.random() * 6);
     const path = buildBezierPath(from, to, steps);
     pointer(board, 'pointermove', from, 0);
     await sleep(12 + Math.random() * 14);
+    if (generation !== moveGeneration) return false;
     if (game.isDragging?.() || game.getFEN() !== fenBefore) return false;
     pointer(board, 'pointerdown', from, 1);
     await sleep(35 + Math.random() * 55);
+    if (generation !== moveGeneration) return false;
     for (let i = 1; i < path.length; i++) {
       pointer(board, 'pointermove', path[i], 1);
       await sleep(8 + Math.random() * 9);
+    if (generation !== moveGeneration) return false;
     }
     pointer(board, 'pointerup', to, 0);
   }
 
-  if (promo) await clickPromotionPiece(promo, turn, game, fenBefore);
+  if (promo) await clickPromotionPiece(promo, turn, game, fenBefore, false, generation);
+    if (generation !== moveGeneration) return false;
   await sleep(35);
+    if (generation !== moveGeneration) return false;
   if (game.getFEN() !== fenBefore) return true;
   if (game.isDragging?.() || !board.isConnected) return false;
 
-  await tap(board, from);
+  await tap(board, from, generation);
+    if (generation !== moveGeneration) return false;
   await sleep(30);
+    if (generation !== moveGeneration) return false;
   if (game.getFEN() !== fenBefore) return true;
   if (game.isDragging?.() || !board.isConnected) return false;
-  await tap(board, to);
-  if (promo) await clickPromotionPiece(promo, turn, game, fenBefore);
+  await tap(board, to, generation);
+    if (generation !== moveGeneration) return false;
+  if (promo) await clickPromotionPiece(promo, turn, game, fenBefore, false, generation);
+    if (generation !== moveGeneration) return false;
   await sleep(35);
+    if (generation !== moveGeneration) return false;
   return game.getFEN() !== fenBefore;
 }
 
 export async function dispatchPremove(uciMove: string, expectedFen?: string): Promise<boolean> {
+  const generation = moveGeneration;
   const board = getBoardElement();
   if (!board?.game || !validUci.test(uciMove)) return false;
   const game = board.game;
@@ -274,6 +298,7 @@ export async function dispatchPremove(uciMove: string, expectedFen?: string): Pr
 
   for (let waited = 0; waited < 350 && game.isAnimating?.(); waited += 25) {
     await sleep(25);
+    if (generation !== moveGeneration) return false;
     const currentFen = game.getFEN();
     if (
       game.isDragging?.() ||
@@ -292,14 +317,22 @@ export async function dispatchPremove(uciMove: string, expectedFen?: string): Pr
   const promo = uci[4];
   const promoColor = uci[3] === '8' ? 'w' : 'b';
   const queued = () => (game.premoves?.getQueue?.()?.length ?? 0) > 0;
-  if (queued()) cancelOnBoard(board);
+  if (queued()) {
+    if (extensionOwnedPremove !== board) return false;
+    cancelOnBoard(board);
+    extensionOwnedPremove = null;
+  }
 
-  await instantDrag(board, from, to);
+  await instantDrag(board, from, to, generation);
+    if (generation !== moveGeneration) return false;
   if (promo) {
-    await clickPromotionPiece(promo, promoColor, game, fenBefore, true);
+    await clickPromotionPiece(promo, promoColor, game, fenBefore, true, generation);
+    if (generation !== moveGeneration) return false;
   }
   await sleep(35);
-  if (queued() || game.getFEN() !== fenBefore) return true;
+    if (generation !== moveGeneration) return false;
+  if (queued()) { extensionOwnedPremove = board; return true; }
+  if (game.getFEN() !== fenBefore) return true;
   if (
     game.isDragging?.() ||
     !board.isConnected ||
@@ -308,21 +341,33 @@ export async function dispatchPremove(uciMove: string, expectedFen?: string): Pr
     return false;
   }
 
-  await tap(board, from);
+  await tap(board, from, generation);
+    if (generation !== moveGeneration) return false;
   await sleep(30);
-  if (queued() || game.getFEN() !== fenBefore) return true;
+    if (generation !== moveGeneration) return false;
+  if (queued()) { extensionOwnedPremove = board; return true; }
+  if (game.getFEN() !== fenBefore) return true;
   if (game.isDragging?.() || !board.isConnected) return false;
-  await tap(board, to);
+  await tap(board, to, generation);
+    if (generation !== moveGeneration) return false;
   if (promo) {
-    await clickPromotionPiece(promo, promoColor, game, fenBefore, true);
+    await clickPromotionPiece(promo, promoColor, game, fenBefore, true, generation);
+    if (generation !== moveGeneration) return false;
   }
   await sleep(35);
-  return queued() || game.getFEN() !== fenBefore;
+    if (generation !== moveGeneration) return false;
+  if (queued()) { extensionOwnedPremove = board; return true; }
+  return game.getFEN() !== fenBefore;
 }
 
-export function cancelQueuedPremove(): void {
+export function cancelExtensionPremove(): void {
   const board = getBoardElement();
-  if (board) cancelOnBoard(board);
+  if (board && board === extensionOwnedPremove && board.game?.premoves?.getQueue?.()?.length) cancelOnBoard(board);
+  extensionOwnedPremove = null;
+}
+export function cancelQueuedPremove(): void {
+  abortActiveMoves();
+  cancelExtensionPremove();
 }
 
 function cancelOnBoard(board: ChesscomBoardElement): void {

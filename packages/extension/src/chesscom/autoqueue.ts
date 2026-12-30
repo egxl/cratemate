@@ -1,3 +1,10 @@
+import { getMoveGeneration } from './pointer-driver';
+
+const NEW_TIME_CONTROL_LABEL =
+  /^new\s+(?:\d+(?:\/\d+)?\s*(?:sec|secs|second|seconds|min|mins|minute|minutes)\b|\d+(?:\/\d+)?\s*\|\s*\d+\b)/i;
+const MODAL_POLL_MS = 200;
+const MIN_MODAL_GRACE_MS = 2000;
+
 function isAvailable(element: HTMLElement): boolean {
   const visibility = element.ownerDocument.defaultView?.getComputedStyle(element).visibility;
   return !element.matches(':disabled, [disabled], [aria-disabled="true"]') &&
@@ -8,12 +15,18 @@ function isAvailable(element: HTMLElement): boolean {
 export function findAutoQueueTarget(doc: Document): HTMLElement | null {
   const candidates = [
     ...doc.querySelectorAll<HTMLElement>('[data-cy="game-over-modal-new-game-button"]'),
-    ...doc.querySelectorAll<HTMLElement>('[class*="game-over"] button[class*="cc-button-primary"]'),
+    ...doc.querySelectorAll<HTMLElement>('[class*="game-over"] button'),
   ];
-  return candidates.find((button) => /^new\s+(?:\d+\s*(?:min|mins|minute|minutes)\b|\d+\s*\|\s*\d+\b)/i.test(button.textContent?.trim() ?? '') && isAvailable(button)) ?? null;
+  return (
+    candidates.find((button) => {
+      const label = (button.textContent ?? '').trim().replace(/\s+/g, ' ');
+      return NEW_TIME_CONTROL_LABEL.test(label) && isAvailable(button);
+    }) ?? null
+  );
 }
 
 export class AutoQueue {
+  private generation = 0;
   private timeout: number | null = null;
   private interval: number | null = null;
   private host: HTMLElement | null = null;
@@ -52,6 +65,7 @@ export class AutoQueue {
   }
 
   cancel(): void {
+    this.generation++;
     if (this.timeout !== null) window.clearTimeout(this.timeout);
     if (this.interval !== null) window.clearInterval(this.interval);
     this.timeout = null;
@@ -67,12 +81,16 @@ export class AutoQueue {
   }
 
   update(enabled: boolean, gameOver: boolean, boardMode: string, delaySeconds: number, puzzleMode: boolean, legitMode: boolean): void {
-    const routeAllowed = /^\/(?:game\/|(?:play\/online|live)(?:\/|$))/.test(window.location.pathname);
-    if (!enabled || puzzleMode || legitMode || !routeAllowed || boardMode !== 'playing') {
+    const routeAllowed = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:game\/|(?:play\/online|live)(?:\/|$))/i.test(window.location.pathname);
+    if (!enabled || puzzleMode || legitMode || !routeAllowed) {
       this.reset();
       return;
     }
     if (!gameOver) {
+      if (boardMode !== 'playing') {
+        this.reset();
+        return;
+      }
       this.hadLiveGame = true;
       if (this.completedGame) {
         if (this.timeout !== null) window.clearTimeout(this.timeout);
@@ -84,15 +102,26 @@ export class AutoQueue {
       }
       return;
     }
+    if (boardMode === 'passive-observing') {
+      this.reset();
+      return;
+    }
     if (!this.hadLiveGame || this.completedGame) return;
 
     this.completedGame = true;
+    const generation = this.generation;
+    const moveGeneration = getMoveGeneration();
+    const valid = () => generation === this.generation && moveGeneration === getMoveGeneration();
     const gamePath = window.location.pathname;
-    const deadline = Date.now() + Math.max(0, delaySeconds) * 1000;
-    const render = () => this.showStatus(`Next game in ${Math.max(0, Math.ceil((deadline - Date.now()) / 1000))}s`);
+    const delayMs = Math.max(0, delaySeconds) * 1000;
+    const now = Date.now();
+    const deadline = now + delayMs;
+    const retryUntil = now + Math.max(delayMs, MIN_MODAL_GRACE_MS);
+    const render = () => { if (valid()) this.showStatus(`Next game in ${Math.max(0, Math.ceil((deadline - Date.now()) / 1000))}s`); };
     render();
     this.interval = window.setInterval(render, 250);
-    this.timeout = window.setTimeout(() => {
+    const attemptClick = () => {
+      if (!valid()) return;
       if (this.interval !== null) window.clearInterval(this.interval);
       this.interval = null;
       this.timeout = null;
@@ -101,9 +130,14 @@ export class AutoQueue {
       if (target) {
         this.hideStatus();
         target.click();
-      } else {
-        this.showStatus('Auto Next stopped. New game button unavailable.');
+        return;
       }
-    }, Math.max(0, delaySeconds) * 1000);
+      if (Date.now() < retryUntil) {
+        this.timeout = window.setTimeout(attemptClick, MODAL_POLL_MS);
+        return;
+      }
+      this.showStatus('Auto Next stopped. New game button unavailable.');
+    };
+    this.timeout = window.setTimeout(attemptClick, delayMs);
   }
 }

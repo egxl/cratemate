@@ -6,6 +6,7 @@ import {
   detectTimeControl,
   formatScore,
   normalizeConfig,
+  resolvePonderEngineId,
   scoreToEvalBarPercent,
   squareEnumToAlgebraic,
 } from '../index';
@@ -43,6 +44,15 @@ describe('config normalization', () => {
   ] as const)('migrates legacy arena strategy %s to %s', (legacy, arenaStrategy) => {
     expect(normalizeConfig({ arenaEngineId: 'stockfish', arenaStrategy: legacy, strategy: 'elo_capped' }))
       .toEqual({ ...DEFAULT_CONFIG, arenaEngineId: 'drawfish', arenaStrategy, strategy: 'elo_capped' });
+  });
+
+  it('resolves the active primary engine for ponder/premove analysis', () => {
+    expect(resolvePonderEngineId({ ...DEFAULT_CONFIG, primaryEngineId: 'drawfish', strategy: 'best' })).toBe('drawfish');
+    expect(resolvePonderEngineId({ ...DEFAULT_CONFIG, primaryEngineId: 'stockfish', strategy: 'drawfish' })).toBe('drawfish');
+    expect(resolvePonderEngineId({ ...DEFAULT_CONFIG, primaryEngineId: 'stockfish', strategy: 'worst_drawfish' })).toBe('drawfish');
+    expect(resolvePonderEngineId({ ...DEFAULT_CONFIG, primaryEngineId: 'stockfish', strategy: 'best' })).toBe('stockfish');
+    expect(resolvePonderEngineId({ ...DEFAULT_CONFIG, primaryEngineId: 'drawfish', strategy: 'cccp' })).toBeUndefined();
+    expect(resolvePonderEngineId({ ...DEFAULT_CONFIG, primaryEngineId: 'drawfish', strategy: 'random' })).toBeUndefined();
   });
 });
 

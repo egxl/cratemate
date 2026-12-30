@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::config::{BridgeConfig, EngineEntry};
@@ -24,13 +24,13 @@ pub struct ManagedSlot {
     engine_id: String,
     threads: u16,
     hash_mb: u32,
-    process: UciProcess,
+    full_strength: bool,
+    process: Option<UciProcess>,
 }
 
 pub struct EnginePool {
     config: Arc<BridgeConfig>,
     slots: HashMap<SlotKey, Arc<Mutex<ManagedSlot>>>,
-    cancel_senders: Mutex<HashMap<SlotKey, mpsc::Sender<()>>>,
 }
 
 impl EnginePool {
@@ -38,7 +38,6 @@ impl EnginePool {
         Self {
             config,
             slots: HashMap::new(),
-            cancel_senders: Mutex::new(HashMap::new()),
         }
     }
 
@@ -60,27 +59,6 @@ impl EnginePool {
         ))
     }
 
-    /// Cancel any in-flight search on the given slot (or all slots).
-    pub async fn cancel_slot(&self, slot: &SlotKey) {
-        let sender = self.cancel_senders.lock().await.remove(slot);
-        if let Some(tx) = sender {
-            let _ = tx.send(()).await;
-        }
-    }
-
-    pub async fn cancel_all(&self) {
-        let senders: Vec<_> = self
-            .cancel_senders
-            .lock()
-            .await
-            .drain()
-            .map(|(_, tx)| tx)
-            .collect();
-        for tx in senders {
-            let _ = tx.send(()).await;
-        }
-    }
-
     /// Ensure a live UCI process exists in `slot` for `engine_id` with `threads`.
     pub async fn ensure_slot(
         &mut self,
@@ -88,27 +66,25 @@ impl EnginePool {
         engine_id: &str,
         threads_override: Option<u16>,
         hash_override: Option<u32>,
-    ) -> Result<(Arc<Mutex<ManagedSlot>>, String, mpsc::Receiver<()>)> {
-        let entry = self.resolve_entry(engine_id)?;
+        full_strength: bool,
+    ) -> Result<(Arc<Mutex<ManagedSlot>>, String)> {
+        let entry = if full_strength {
+            self.config
+                .find_engine(engine_id)
+                .ok_or_else(|| anyhow!("engine '{engine_id}' is not configured"))?
+                .clone()
+        } else {
+            self.resolve_entry(engine_id)?
+        };
         let desired_threads = threads_override.unwrap_or(entry.threads).max(1);
         let desired_hash = hash_override.unwrap_or(entry.hash_mb);
-
-        // Cancel any in-flight search on this slot BEFORE locking `existing`,
-        // otherwise `existing.lock().await` deadlocks against `run_managed_search`.
-        let (cancel_tx, cancel_rx) = mpsc::channel(1);
-        if let Some(prev) = self
-            .cancel_senders
-            .lock()
-            .await
-            .insert(slot.clone(), cancel_tx)
-        {
-            let _ = prev.try_send(());
-        }
 
         let needs_respawn = match self.slots.get(&slot) {
             Some(existing) => {
                 let guard = existing.lock().await;
-                guard.engine_id != entry.id
+                guard.process.is_none()
+                    || guard.full_strength != full_strength
+                    || guard.engine_id != entry.id
                     || guard.threads != desired_threads
                     || guard.hash_mb != desired_hash
             }
@@ -118,7 +94,9 @@ impl EnginePool {
         if needs_respawn {
             if let Some(old) = self.slots.remove(&slot) {
                 if let Ok(managed) = Arc::try_unwrap(old) {
-                    managed.into_inner().process.shutdown().await;
+                    if let Some(process) = managed.into_inner().process {
+                        process.shutdown().await;
+                    }
                 }
             }
             info!(slot = ?slot, engine = %entry.id, threads = desired_threads, hash_mb = desired_hash, "spawning UCI engine");
@@ -131,7 +109,17 @@ impl EnginePool {
             let mut options = entry.uci_options.clone();
             options.retain(|key, _| {
                 !(threads_override.is_some() && key.eq_ignore_ascii_case("Threads")
-                    || hash_override.is_some() && key.eq_ignore_ascii_case("Hash"))
+                    || hash_override.is_some() && key.eq_ignore_ascii_case("Hash")
+                    || full_strength
+                        && [
+                            "Skill Level",
+                            "UCI_LimitStrength",
+                            "UCI_Elo",
+                            "Elo",
+                            "MultiPV",
+                        ]
+                        .iter()
+                        .any(|option| key.eq_ignore_ascii_case(option)))
             });
             let process = UciProcess::spawn(
                 &entry.id,
@@ -149,27 +137,30 @@ impl EnginePool {
                     engine_id: actual_id,
                     threads: desired_threads,
                     hash_mb: desired_hash,
-                    process,
+                    full_strength,
+                    process: Some(process),
                 })),
             );
         }
 
         let handle = Arc::clone(self.slots.get(&slot).unwrap());
-        Ok((handle, entry.id, cancel_rx))
+        Ok((handle, entry.id))
     }
 
     pub async fn shutdown_all(&mut self) {
-        self.cancel_all().await;
         let drained: Vec<_> = self.slots.drain().collect();
         for (slot, handle) in drained {
             debug!(slot = ?slot, "shutting down UCI engine slot");
             if let Ok(mutex) = Arc::try_unwrap(handle) {
-                mutex.into_inner().process.shutdown().await;
+                if let Some(process) = mutex.into_inner().process {
+                    process.shutdown().await;
+                }
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_managed_search(
     handle: Arc<Mutex<ManagedSlot>>,
     fen: String,
@@ -177,13 +168,20 @@ pub async fn run_managed_search(
     elo: Option<u16>,
     go_cmd: String,
     hard_timeout: Duration,
-    mut cancel_rx: mpsc::Receiver<()>,
+    mut cancelled: watch::Receiver<bool>,
     on_info: impl Fn(ParsedInfo) + Send + 'static,
 ) -> Result<Option<SearchOutcome>> {
-    let mut guard = handle.lock().await;
-    guard
-        .process
-        .search(
+    let mut guard = tokio::select! {
+        biased;
+        _ = cancelled.wait_for(|value| *value) => return Ok(None),
+        guard = handle.lock() => guard,
+    };
+    let Some(process) = guard.process.as_mut() else {
+        return Err(anyhow!("engine slot has no running process"));
+    };
+    let outcome = {
+        let (cancel_tx, mut cancel_rx) = mpsc::channel(1);
+        let search = process.search(
             &fen,
             multipv,
             elo,
@@ -191,6 +189,21 @@ pub async fn run_managed_search(
             hard_timeout,
             &mut cancel_rx,
             on_info,
-        )
-        .await
+        );
+        tokio::pin!(search);
+        tokio::select! {
+            biased;
+            _ = async { let _ = cancelled.wait_for(|value| *value).await; } => {
+                let _ = cancel_tx.try_send(());
+                search.await
+            }
+            result = &mut search => result,
+        }
+    };
+    if !matches!(outcome, Ok(Some(_))) {
+        // A failed stop can leave a bestmove in stdout. Recreate the process
+        // before the next job instead of reading a result from the old search.
+        guard.process = None;
+    }
+    outcome
 }

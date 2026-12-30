@@ -288,6 +288,8 @@ pub enum ClientMessage {
         client_version: String,
     },
     Analyze {
+        #[serde(default)]
+        learning_mode: bool,
         request_id: u64,
         tab_id: u32,
         fen: String,
@@ -327,6 +329,8 @@ pub enum ClientMessage {
         hash_mb: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_movetime_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine_id: Option<String>,
         request_id: u64,
         tab_id: u32,
         fen: String,
@@ -334,11 +338,50 @@ pub enum ClientMessage {
         clocks: Option<ClockState>,
         premove_mode: PremoveMode,
     },
+    GradeMove {
+        request_id: u64,
+        tab_id: u32,
+        fen: String,
+        last_move: LastMoveInfo,
+        #[serde(default)]
+        history_uci: Vec<String>,
+        #[serde(default)]
+        clocks: Option<ClockState>,
+        #[serde(default)]
+        hash_mb: Option<u32>,
+        #[serde(default)]
+        max_movetime_ms: Option<u64>,
+    },
+    PracticeEval {
+        request_id: u64,
+        tab_id: u32,
+        fen: String,
+        #[serde(default)]
+        history_uci: Vec<String>,
+        #[serde(default)]
+        origin_fen: Option<String>,
+        #[serde(default = "default_practice_multipv")]
+        multipv: u16,
+        #[serde(default = "default_practice_movetime")]
+        max_movetime_ms: u64,
+        #[serde(default)]
+        hash_mb: Option<u32>,
+    },
     Stop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
         #[serde(default)]
         tab_id: Option<u32>,
     },
     ListEngines,
+}
+
+fn default_practice_multipv() -> u16 {
+    2
+}
+
+fn default_practice_movetime() -> u64 {
+    250
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,6 +419,44 @@ pub struct PvSummary {
     pub pv: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndgameWdl {
+    Win,
+    Draw,
+    Loss,
+    CursedWin,
+    BlessedLoss,
+    MaybeWin,
+    MaybeLoss,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndgameTbInfo {
+    pub wdl: EndgameWdl,
+    pub pov: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dtz: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rounded: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BookStatus {
+    Hit,
+    Miss,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatusKind {
+    Skipped,
+    Cancelled,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
@@ -384,6 +465,8 @@ pub enum ServerMessage {
         engines: Vec<EngineSummary>,
         has_book: bool,
         has_syzygy: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capabilities: Vec<String>,
     },
     EngineInfo {
         request_id: u64,
@@ -397,6 +480,8 @@ pub enum ServerMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         time_ms: Option<u64>,
         pv: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        is_bound: Option<bool>,
     },
     Recommendation {
         request_id: u64,
@@ -427,6 +512,55 @@ pub enum ServerMessage {
         win_prob_loss: f64,
         #[serde(skip_serializing_if = "Option::is_none")]
         best_uci: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tab_id: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prev_fen: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        eval_after: Option<Score>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        eval_before: Option<Score>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        second_before: Option<Score>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        depth_before: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        depth_after: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        engine_id: Option<String>,
+    },
+    JobStatus {
+        request_id: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tab_id: Option<u32>,
+        status: JobStatusKind,
+        reason: String,
+    },
+    LearningMeta {
+        request_id: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tab_id: Option<u32>,
+        fen: String,
+        book_status: BookStatus,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tb: Option<EndgameTbInfo>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        opponent_threat_uci: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        opponent_threat_cp: Option<i32>,
+    },
+    PracticeResult {
+        request_id: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tab_id: Option<u32>,
+        fen: String,
+        engine_id: String,
+        depth: u16,
+        lines: Vec<PvSummary>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tb: Option<EndgameTbInfo>,
     },
     Engines {
         engines: Vec<EngineSummary>,
@@ -442,6 +576,77 @@ pub enum ServerMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v1_defaults_and_optional_fields_remain_compatible() {
+        let old_ready = r#"{"type":"ready","protocol_version":1,"engines":[],"has_book":false,"has_syzygy":false}"#;
+        let ready: ServerMessage = serde_json::from_str(old_ready).unwrap();
+        assert!(
+            matches!(&ready, ServerMessage::Ready { capabilities, .. } if capabilities.is_empty())
+        );
+        assert!(
+            serde_json::to_value(ready)
+                .unwrap()
+                .get("capabilities")
+                .is_none()
+        );
+
+        let old_analyze = r#"{"type":"analyze","request_id":1,"tab_id":2,"fen":"fen","strategy":{"kind":"best"}}"#;
+        assert!(matches!(
+            serde_json::from_str::<ClientMessage>(old_analyze).unwrap(),
+            ClientMessage::Analyze {
+                learning_mode: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            serde_json::from_str::<ClientMessage>(r#"{"type":"stop","tab_id":2}"#).unwrap(),
+            ClientMessage::Stop {
+                request_id: None,
+                tab_id: Some(2)
+            }
+        ));
+
+        let quality = r#"{"type":"move_quality","ply_fen":"fen","played_uci":"e2e4","classification":"best","win_prob_loss":0}"#;
+        let quality: ServerMessage = serde_json::from_str(quality).unwrap();
+        assert!(matches!(
+            &quality,
+            ServerMessage::MoveQuality {
+                eval_after: None,
+                request_id: None,
+                ..
+            }
+        ));
+        assert!(
+            serde_json::to_value(quality)
+                .unwrap()
+                .get("request_id")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn practice_defaults_and_tablebase_wire_values() {
+        let practice: ClientMessage = serde_json::from_str(
+            r#"{"type":"practice_eval","request_id":1,"tab_id":2,"fen":"fen"}"#,
+        )
+        .unwrap();
+        assert!(matches!(practice, ClientMessage::PracticeEval {
+            multipv: 2, max_movetime_ms: 250, origin_fen: None, history_uci, ..
+        } if history_uci.is_empty()));
+        let tb = EndgameTbInfo {
+            wdl: EndgameWdl::BlessedLoss,
+            pov: "stm".into(),
+            dtz: Some(-101),
+            rounded: Some(true),
+        };
+        assert_eq!(
+            serde_json::to_value(tb).unwrap(),
+            serde_json::json!({
+                "wdl":"blessed_loss","pov":"stm","dtz":-101,"rounded":true
+            })
+        );
+    }
 
     #[test]
     fn score_ordering_is_monotonic_for_mate_and_cp() {

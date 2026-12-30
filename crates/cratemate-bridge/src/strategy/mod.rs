@@ -96,6 +96,47 @@ pub fn select_best_depth_lines(
     }
 }
 
+/// Select the deepest iteration with exact, distinct, legal root moves at
+/// each requested rank. A partial or bounded iteration never supplies a gap.
+pub(crate) fn select_exact_depth_lines(
+    pos: &Chess,
+    infos: &[ParsedInfo],
+    count: u16,
+) -> Option<(u16, Vec<PvSummary>)> {
+    let mut by_depth = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for info in infos {
+        if info.is_bound || !(1..=count).contains(&info.multipv) {
+            continue;
+        }
+        let (Some(depth), Some(score), Some(root)) = (info.depth, info.score, info.pv.first())
+        else {
+            continue;
+        };
+        let Ok(root) = parse_uci_move(pos, root) else {
+            continue;
+        };
+        let mut pv = info.pv.clone();
+        pv[0] = move_to_uci(root);
+        by_depth.entry(depth).or_default().insert(
+            info.multipv,
+            PvSummary {
+                multipv: info.multipv,
+                depth,
+                score,
+                pv,
+            },
+        );
+    }
+
+    by_depth.into_iter().rev().find_map(|(depth, lines)| {
+        let roots = lines
+            .values()
+            .map(|line| &line.pv[0])
+            .collect::<std::collections::HashSet<_>>();
+        (roots.len() == usize::from(count)).then(|| (depth, lines.into_values().collect()))
+    })
+}
+
 pub fn to_pv_summaries(lines: &[ParsedInfo]) -> Vec<PvSummary> {
     let mut sorted = lines.to_vec();
     sorted.sort_by_key(|l| l.multipv);
